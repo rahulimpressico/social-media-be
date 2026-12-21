@@ -1,7 +1,7 @@
 """Provider-agnostic AI entry point. Features call `run_structured`; swapping vendors means adding a provider class here."""
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -22,6 +22,8 @@ class Usage:
     model: str
     input_tokens: int
     output_tokens: int
+    grounded: bool = False  # the answer used Google Search
+    sources: list = field(default_factory=list)  # [{title, url}] the search drew on
 
 
 class AIProvider(Protocol):
@@ -76,10 +78,11 @@ def provider_for(db: Db, workspace_id: uuid.UUID, user_id: uuid.UUID, tier: str)
     return get_provider(), "server"
 
 
-def run_structured_usage(db: Db, *, workspace_id: uuid.UUID, user_id: uuid.UUID, feature: str, schema: type[T], system: str, prompt: str, max_tokens: int = 3000, tier: str = "paid") -> tuple[T, Usage, str]:
+def run_structured_usage(db: Db, *, workspace_id: uuid.UUID, user_id: uuid.UUID, feature: str, schema: type[T], system: str, prompt: str, max_tokens: int = 3000, tier: str = "paid", grounded: bool = False) -> tuple[T, Usage, str]:
     provider, used = provider_for(db, workspace_id, user_id, tier)
+    extra = {"grounded": True} if grounded and getattr(provider, "grounding", False) else {}  # Google Search grounding exists on Gemini only; other providers just skip it
     try:
-        out, usage = provider.generate(system=system, prompt=prompt, schema=schema, max_tokens=max_tokens)
+        out, usage = provider.generate(system=system, prompt=prompt, schema=schema, max_tokens=max_tokens, **extra)
     except ApiError:
         raise
     except (ValidationError, ValueError, KeyError, IndexError) as e:

@@ -1,11 +1,13 @@
+import os
 from functools import lru_cache
+from urllib.parse import urlparse
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     env: str = "development"
     database_url: str = "postgresql+psycopg://smm:smm@localhost:5432/smm"
@@ -18,6 +20,13 @@ class Settings(BaseSettings):
             if v.startswith(prefix):
                 return "postgresql+psycopg://" + v[len(prefix):]
         return v
+
+    @model_validator(mode="after")
+    def _db_must_be_set_on_render(self):
+        """On Render a localhost database can never work: it means DATABASE_URL was never set. Say so instead of a 100-line connection traceback."""
+        if os.environ.get("RENDER") and urlparse(self.database_url).hostname in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("DATABASE_URL is not set on this Render service. Add it under Environment (use the Postgres database's Internal Database URL).")
+        return self
 
     jwt_secret: str  # required: no default so a missing secret fails loudly
     encryption_key: str  # Fernet key; encrypts OAuth tokens at rest
@@ -36,6 +45,8 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     openrouter_api_key: str = ""
     youtube_api_key: str = ""
+    news_country: str = "IN"  # region for "live trends" headlines (Google News)
+    news_lang: str = "en"
 
 
 

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session as Db
 
 from app.ai import run_structured_usage, user_key, workspace_key
 from app.ai.agents import AGENTS, _RULES, build_prompt
+from app.ai.prompts.studio import clean, wants_emoji
 from app.ai.providers import MODEL_RE, PROVIDERS
 from app.api.deps import audit, current_user, membership
 from app.core.crypto import encrypt
@@ -16,6 +17,7 @@ from app.db.session import get_db
 from app.ai.agents import CustomOut
 from app.models import AiKey, Brand, BrandKnowledgeProfile, Competitor, User, UserAiKey, WorkspaceMember
 from app.services import web
+from app.services import news as news_svc
 from app.services.errors import ApiError
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/ai", tags=["ai"])
@@ -26,7 +28,7 @@ use = membership("research.write")
 
 @router.get("/agents")
 def agents(m: WorkspaceMember = Depends(view)):
-    return [{"id": a.id, "label": a.label, "description": a.description, "tier": a.tier, "soon": a.soon} for a in AGENTS.values()]
+    return [{"id": a.id, "label": a.label, "description": a.description, "tier": a.tier, "soon": a.soon, "live": a.id in LIVE_AGENTS} for a in AGENTS.values()]
 
 
 def _desc(k):
@@ -100,7 +102,11 @@ class RunIn(BaseModel):
     tone: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
     instructions: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
     brand_id: uuid.UUID | None = None
+    live: bool = False  # live trends: Google News headlines for any provider, plus Google Search grounding when the key is Gemini
     use_paid: bool | None = None  # True: use MY paid key; False: force the shared free key; None: the agent's default
+
+
+LIVE_AGENTS = {"post_pack", "captions", "hashtags", "content_ideas", "reel_script", "weekly_plan", "content_strategy"}  # tools where timely angles help (not replies / repurpose / custom)
 
 
 @router.post("/agents/{agent_id}")
@@ -120,11 +126,23 @@ def run_agent(agent_id: str, body: RunIn, m: WorkspaceMember = Depends(use), use
         prof = db.scalar(select(BrandKnowledgeProfile).where(BrandKnowledgeProfile.brand_id == b.id))
         d = (prof.data if prof else {}) or {}
         brand = {"name": b.name, **{k: d.get(k) for k in ("business_description", "industry", "target_audience", "brand_positioning", "tone_of_voice", "content_themes") if d.get(k)}}
+    live = body.live and agent.id in LIVE_AGENTS
+    st = get_settings()
+    headlines = news_svc.headlines(f"{body.topic} {brand['name'] if brand else ''}", country=st.news_country, lang=st.news_lang) if live else []
     out, usage, used = run_structured_usage(
         db, workspace_id=m.workspace_id, user_id=user.id, feature=f"agent.{agent.id}", schema=agent.schema, system=agent.system,
-        prompt=build_prompt(agent.task, topic=body.topic, platform=body.platform, tone=body.tone, brand=brand, instructions=body.instructions, custom=agent.id == "custom"), max_tokens=agent.max_tokens, tier=agent.tier if body.use_paid is None else ("paid" if body.use_paid else "free"),
+        prompt=build_prompt(agent.task, topic=body.topic, platform=body.platform, tone=body.tone, brand=brand, instructions=body.instructions, custom=agent.id == "custom", news=headlines, grounded=live), max_tokens=agent.max_tokens, tier=agent.tier if body.use_paid is None else ("paid" if body.use_paid else "free"), grounded=live,
     )
-    return {"agent": agent.id, "result": out.model_dump(), "ai_generated": True, "model": usage.model, "key_used": used}
+    result = clean(out.model_dump(), allow_emoji=wants_emoji(body.topic, body.instructions, body.tone))  # no emojis or em dashes unless the user asked
+    resp = {"agent": agent.id, "result": result, "ai_generated": True, "model": usage.model, "key_used": used}
+    if live:
+        seen, sources = set(), []
+        for src in [*usage.sources, *({"title": h["title"], "url": h["url"], "source": h["source"]} for h in headlines)]:
+            if src["url"] and src["url"] not in seen:
+                seen.add(src["url"])
+                sources.append(src)
+        resp["live"] = {"grounded": usage.grounded, "news": len(headlines), "sources": sources[:10]}
+    return resp
 
 
 TASKS = {
@@ -167,4 +185,4 @@ def competitor_ai(mode: Literal["research", "compare", "outperform"], body: Comp
     parts.append("Use only the information above. Where it is missing, say so instead of guessing. Plain text with short headings, no markdown tables.")
     out, usage, used = run_structured_usage(db, workspace_id=m.workspace_id, user_id=user.id, feature=f"competitors.{mode}", schema=CustomOut, system=_RULES,
                                             prompt="\n\n".join(parts), max_tokens=3500, tier="free")
-    return {"mode": mode, "text": out.text, "model": usage.model, "key_used": used, "competitors": [c.name for c in comps]}
+    return {"mode": mode, "text": clean(out.text), "model": usage.model, "key_used": used, "competitors": [c.name for c in comps]}

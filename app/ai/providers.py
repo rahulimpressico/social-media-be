@@ -64,17 +64,31 @@ class OpenAICompatProvider:
 
 
 class GeminiProvider:
+    grounding = True  # supports Google Search grounding in the same call
+
     def __init__(self, api_key: str, model: str):
         self.key, self.model = api_key, model
 
-    def generate(self, *, system, prompt, schema, max_tokens):
+    def generate(self, *, system, prompt, schema, max_tokens, grounded=False):
         from app.ai import Usage
 
-        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": _prompt(prompt, schema)}]}],
-                "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": max_tokens, "temperature": 0.7}}
+        cfg = {"maxOutputTokens": max_tokens, "temperature": 0.8, **({"thinkingConfig": {"thinkingBudget": 0}} if "flash" in self.model else {})}
+        if not grounded:
+            cfg["responseMimeType"] = "application/json"  # JSON mode cannot be combined with the search tool, so grounded answers are parsed from text
+        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": _prompt(prompt, schema)}]}], "generationConfig": cfg}
+        if grounded:
+            body["tools"] = [{"google_search": {}}]
         d = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent", {"x-goog-api-key": self.key}, body)
         u = d.get("usageMetadata") or {}
-        return schema.model_validate(parse_json(d["candidates"][0]["content"]["parts"][0]["text"])), Usage(self.model, u.get("promptTokenCount", 0), u.get("candidatesTokenCount", 0))
+        cand = d["candidates"][0]
+        text = "".join(p.get("text", "") for p in cand["content"]["parts"])
+        seen, sources = set(), []
+        for c in (cand.get("groundingMetadata") or {}).get("groundingChunks", []):
+            w = c.get("web") or {}
+            if w.get("uri") and w["uri"] not in seen:
+                seen.add(w["uri"])
+                sources.append({"title": (w.get("title") or w["uri"])[:200], "url": w["uri"][:600]})
+        return schema.model_validate(parse_json(text)), Usage(self.model, u.get("promptTokenCount", 0), u.get("candidatesTokenCount", 0), grounded=grounded, sources=sources[:8])
 
 
 def build(provider: str, api_key: str, model: str):
