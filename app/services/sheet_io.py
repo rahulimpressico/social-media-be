@@ -60,7 +60,10 @@ def coerce(col: dict, v: Any) -> tuple[Any, str | None]:
         return None, ("Required" if col.get("required") else None)
     err: str | None = None
     if t in ("text", "long_text", "person", "reference"):
-        v = str(v) if not isinstance(v, str) else v
+        if isinstance(v, (datetime, date)):
+            v = v.isoformat()[:10] if not isinstance(v, datetime) or v.time() == time(0) else v.isoformat(sep=" ")
+        elif not isinstance(v, str) and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            v = str(v)  # numbers stay numbers so a re-export writes the same Excel value
     elif t == "date":
         d = parse_date(v)
         v, err = (d.isoformat(), None) if d else (str(v), "Invalid date")
@@ -258,6 +261,12 @@ def infer_type(name: str, values: list, dv: list[str] | None = None) -> tuple[st
     return "text", []
 
 
+def preamble(g: list[list], h: int) -> list[list[str]]:
+    """Rows above the header (titles etc.), kept at their original row and column so an export puts them back where they were."""
+    rows = [["" if blank(c) else str(c) for c in r] for r in g[:h]]
+    return [r[: max((i + 1 for i, c in enumerate(r) if c), default=0)] for r in rows]  # blank rows are kept too, so the header lands on its original row
+
+
 def analyse(p: Parsed, header_row: int | None = None, sample: int = 15) -> dict:
     """What the import wizard shows for one sheet: detected header row, columns with inferred types, and a preview."""
     g = p["grid"]
@@ -272,7 +281,7 @@ def analyse(p: Parsed, header_row: int | None = None, sample: int = 15) -> dict:
             cols.append({"index": i, "name": name or f"Column {col_letter(i)}", "type": t, "options": opts[:100], "id_col": name.lower() == "_id"})
     prev = [[None if blank(c) else (c.isoformat() if isinstance(c, (datetime, date, time)) else c) for c in r] for r in data[:sample]]
     return {"name": p["name"], "header_row": h + 1, "row_count": sum(1 for r in data if not all(blank(c) for c in r)), "columns": cols, "sample": prev,
-            "preamble": [[str(c) for c in r if not blank(c)] for r in g[:h] if any(not blank(c) for c in r)], "notes": p["notes"]}
+            "preamble": preamble(g, h), "notes": p["notes"]}
 
 
 # ---------------- import planning ----------------
@@ -368,7 +377,7 @@ def plan_sheet(p: Parsed, cfg: dict, existing_cols: list[dict] | None, existing_
     for row in rows:
         row.pop("row", None)
     return {"columns_new": columns_new, "rows": rows, "deleted": deleted, "warnings": warnings, "diff": diff, "synced": synced, "has_ids": id_idx is not None,
-            "preamble": [[str(c) for c in r if not blank(c)] for r in g[:h] if any(not blank(c) for c in r)]}
+            "preamble": preamble(g, h)}
 
 
 def view_config(cols: list[dict]) -> dict:
@@ -432,7 +441,8 @@ def build_workbook(sheets: list[dict], include_ids: bool = True, template: bool 
         pre = s.get("preamble") or []
         for i, line in enumerate(pre, 1):
             for j, t in enumerate(line, 1):
-                ws.cell(i, j, t)
+                if t:
+                    ws.cell(i, j, t)
         h = len(pre) + 1
         cols = s["columns"]
         for j, c in enumerate(cols, 1):

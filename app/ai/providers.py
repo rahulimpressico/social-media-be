@@ -10,7 +10,7 @@ from app.services.errors import ApiError
 
 # id -> metadata. `model` is only a default: the user can change it in Settings when a provider retires one.
 PROVIDERS: dict[str, dict] = {
-    "gemini": {"label": "Google Gemini", "free_tier": True, "model": "gemini-2.5-flash", "key_url": "https://aistudio.google.com/apikey"},
+    "gemini": {"label": "Google Gemini", "free_tier": True, "model": "gemini-3.5-flash-lite", "key_url": "https://aistudio.google.com/apikey"},
     "groq": {"label": "Groq", "free_tier": True, "model": "llama-3.3-70b-versatile", "key_url": "https://console.groq.com/keys"},
     "openrouter": {"label": "OpenRouter", "free_tier": True, "model": "meta-llama/llama-3.3-70b-instruct:free", "key_url": "https://openrouter.ai/keys"},
     "anthropic": {"label": "Anthropic Claude", "free_tier": False, "model": "claude-sonnet-5-5", "key_url": "https://console.anthropic.com/settings/keys"},
@@ -34,8 +34,10 @@ def _post(url: str, headers: dict, body: dict) -> dict:
         raise ApiError(502, "ai_unavailable", "Couldn't reach the AI provider. Please try again.")
     if r.status_code == 429:
         raise ApiError(429, "ai_rate_limited", "The AI provider's rate limit or free quota was reached. Try again shortly, or add a paid key in Settings.")
-    if r.status_code in (400, 401, 403, 404):
-        raise ApiError(400, "ai_key_invalid", "The AI provider rejected the request. Check the API key and model name in Settings.")
+    if r.status_code == 404:  # providers retire models; the key itself is fine
+        raise ApiError(400, "ai_model_unavailable", "That AI model isn't available (it may have been retired). Change the model name in Settings → AI keys.")
+    if r.status_code in (400, 401, 403):
+        raise ApiError(400, "ai_key_invalid", "The AI provider rejected the API key or request. Check the key in Settings → AI keys.")
     if r.status_code >= 400:
         raise ApiError(502, "ai_unavailable", "The AI provider had a problem. Please try again.")
     return r.json()

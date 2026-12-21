@@ -6,7 +6,7 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session as Db
 
-from app.ai import provider_for, run_structured_usage, workspace_key
+from app.ai import run_structured_usage, user_key, workspace_key
 from app.ai.agents import AGENTS, _RULES, build_prompt
 from app.ai.providers import MODEL_RE, PROVIDERS
 from app.api.deps import audit, current_user, membership
@@ -14,7 +14,7 @@ from app.core.crypto import encrypt
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.ai.agents import CustomOut
-from app.models import AiKey, Brand, BrandKnowledgeProfile, Competitor, User, WorkspaceMember
+from app.models import AiKey, Brand, BrandKnowledgeProfile, Competitor, User, UserAiKey, WorkspaceMember
 from app.services import web
 from app.services.errors import ApiError
 
@@ -22,7 +22,6 @@ router = APIRouter(prefix="/workspaces/{workspace_id}/ai", tags=["ai"])
 view = membership("workspace.view")
 manage = membership("workspace.update")
 use = membership("research.write")
-Tier = Literal["free", "paid"]
 
 
 @router.get("/agents")
@@ -30,15 +29,16 @@ def agents(m: WorkspaceMember = Depends(view)):
     return [{"id": a.id, "label": a.label, "description": a.description, "tier": a.tier, "soon": a.soon} for a in AGENTS.values()]
 
 
+def _desc(k):
+    return {"provider": k.provider, "model": k.model or PROVIDERS[k.provider]["model"]} if k else None  # the key itself is never returned
+
+
 @router.get("/settings")
-def get_settings_(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
+def get_settings_(m: WorkspaceMember = Depends(view), user: User = Depends(current_user), db: Db = Depends(get_db)):
     s = get_settings()
     server = any((s.anthropic_api_key, s.gemini_api_key, s.groq_api_key, s.openrouter_api_key))
-    tiers = {}
-    for t in ("free", "paid"):
-        k = workspace_key(db, m.workspace_id, t)
-        tiers[t] = {"provider": k.provider, "model": k.model or PROVIDERS[k.provider]["model"]} if k else None  # the key itself is never returned
-    return {"providers": [{"id": i, **{k: v for k, v in p.items() if k != "model"}, "default_model": p["model"]} for i, p in PROVIDERS.items()], "tiers": tiers, "server_default": server}
+    return {"providers": [{"id": i, **{k: v for k, v in p.items() if k != "model"}, "default_model": p["model"]} for i, p in PROVIDERS.items()],
+            "free": _desc(workspace_key(db, m.workspace_id, "free")), "my_paid": _desc(user_key(db, user.id)), "server_default": server}
 
 
 class KeyIn(BaseModel):
@@ -47,31 +47,51 @@ class KeyIn(BaseModel):
     api_key: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""  # blank = keep the stored key
 
 
-@router.put("/settings/{tier}")
-def put_key(tier: Tier, body: KeyIn, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def _save(db: Db, existing, body: KeyIn, make):
     if body.model and not MODEL_RE.match(body.model):
         raise ApiError(422, "validation_error", "Model name has invalid characters")
-    k = workspace_key(db, m.workspace_id, tier)
     if body.api_key:
         enc = encrypt(body.api_key)
-    elif k and k.provider == body.provider:
-        enc = k.api_key_enc
+    elif existing and existing.provider == body.provider:
+        enc = existing.api_key_enc
     else:
         raise ApiError(422, "validation_error", "Enter an API key")
-    if k:
-        k.provider, k.model, k.api_key_enc = body.provider, body.model, enc
+    if existing:
+        existing.provider, existing.model, existing.api_key_enc = body.provider, body.model, enc
     else:
-        db.add(AiKey(workspace_id=m.workspace_id, tier=tier, provider=body.provider, model=body.model, api_key_enc=enc))
-    audit(db, "ai.key_saved", user, m.workspace_id, tier=tier, provider=body.provider)
+        db.add(make(enc))
+
+
+@router.put("/settings/free")
+def put_free_key(body: KeyIn, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    """The workspace's shared free key (admins only)."""
+    _save(db, workspace_key(db, m.workspace_id, "free"), body, lambda enc: AiKey(workspace_id=m.workspace_id, tier="free", provider=body.provider, model=body.model, api_key_enc=enc))
+    audit(db, "ai.key_saved", user, m.workspace_id, tier="free", provider=body.provider)
     return {"ok": True}
 
 
-@router.delete("/settings/{tier}", status_code=204)
-def delete_key(tier: Tier, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    k = workspace_key(db, m.workspace_id, tier)
+@router.delete("/settings/free", status_code=204)
+def delete_free_key(m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    k = workspace_key(db, m.workspace_id, "free")
     if k:
         db.delete(k)
-        audit(db, "ai.key_removed", user, m.workspace_id, tier=tier)
+        audit(db, "ai.key_removed", user, m.workspace_id, tier="free")
+
+
+@router.put("/my-key")
+def put_my_key(body: KeyIn, m: WorkspaceMember = Depends(view), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    """Your own paid key: private to you, used only for your requests. Any member can set theirs."""
+    _save(db, user_key(db, user.id), body, lambda enc: UserAiKey(user_id=user.id, provider=body.provider, model=body.model, api_key_enc=enc))
+    audit(db, "ai.my_key_saved", user, m.workspace_id, provider=body.provider)  # the audit trail records that a key changed, never the key
+    return {"ok": True}
+
+
+@router.delete("/my-key", status_code=204)
+def delete_my_key(m: WorkspaceMember = Depends(view), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    k = user_key(db, user.id)
+    if k:
+        db.delete(k)
+        audit(db, "ai.my_key_removed", user, m.workspace_id)
 
 
 class RunIn(BaseModel):
@@ -80,6 +100,7 @@ class RunIn(BaseModel):
     tone: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
     instructions: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
     brand_id: uuid.UUID | None = None
+    use_paid: bool | None = None  # True: use MY paid key; False: force the shared free key; None: the agent's default
 
 
 @router.post("/agents/{agent_id}")
@@ -101,7 +122,7 @@ def run_agent(agent_id: str, body: RunIn, m: WorkspaceMember = Depends(use), use
         brand = {"name": b.name, **{k: d.get(k) for k in ("business_description", "industry", "target_audience", "brand_positioning", "tone_of_voice", "content_themes") if d.get(k)}}
     out, usage, used = run_structured_usage(
         db, workspace_id=m.workspace_id, user_id=user.id, feature=f"agent.{agent.id}", schema=agent.schema, system=agent.system,
-        prompt=build_prompt(agent.task, topic=body.topic, platform=body.platform, tone=body.tone, brand=brand, instructions=body.instructions, custom=agent.id == "custom"), max_tokens=agent.max_tokens, tier=agent.tier,
+        prompt=build_prompt(agent.task, topic=body.topic, platform=body.platform, tone=body.tone, brand=brand, instructions=body.instructions, custom=agent.id == "custom"), max_tokens=agent.max_tokens, tier=agent.tier if body.use_paid is None else ("paid" if body.use_paid else "free"),
     )
     return {"agent": agent.id, "result": out.model_dump(), "ai_generated": True, "model": usage.model, "key_used": used}
 

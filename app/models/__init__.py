@@ -466,3 +466,12 @@ class SheetImport(_Mixin, Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     filename: Mapped[str] = mapped_column(String(255))
     summary: Mapped[dict] = mapped_column(FlexJSON, default=dict)
+
+
+class UserAiKey(_Mixin, Base):
+    """A person's own paid AI key. Private to them: used only for their requests, never shown to admins or teammates."""
+    __tablename__ = "user_ai_keys"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
+    provider: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(80), default="")
+    api_key_enc: Mapped[str] = mapped_column(String(1000))

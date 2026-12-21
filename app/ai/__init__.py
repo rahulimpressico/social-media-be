@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session as Db
 
 from app.core.config import get_settings
 from app.core.crypto import decrypt
-from app.models import AiKey, AiUsageLog
+from app.models import AiKey, AiUsageLog, UserAiKey
 from app.services.errors import ApiError
 
 log = logging.getLogger(__name__)
@@ -60,20 +60,24 @@ def workspace_key(db: Db, workspace_id: uuid.UUID, tier: str):
     return db.scalar(select(AiKey).where(AiKey.workspace_id == workspace_id, AiKey.tier == tier))
 
 
-def provider_for(db: Db, workspace_id: uuid.UUID, tier: str) -> tuple[AIProvider, str]:
-    """Workspace key for the wanted tier, else the other tier's key, else the server default. Returns (provider, tier used)."""
+def user_key(db: Db, user_id: uuid.UUID):
+    return db.scalar(select(UserAiKey).where(UserAiKey.user_id == user_id))
+
+
+def provider_for(db: Db, workspace_id: uuid.UUID, user_id: uuid.UUID, tier: str) -> tuple[AIProvider, str]:
+    """Paid work uses the requesting person's OWN key; free work uses the workspace's shared free key. If the preferred one is missing the other
+    is used, then the server default. Returns (provider, which key was used)."""
     from app.ai.providers import build
 
-    other = "paid" if tier == "free" else "free"
-    for t in (tier, other):
-        k = workspace_key(db, workspace_id, t)
+    own, shared = user_key(db, user_id), workspace_key(db, workspace_id, "free")
+    for name, k in ((("paid", own), ("free", shared)) if tier == "paid" else (("free", shared), ("paid", own))):
         if k:
-            return build(k.provider, decrypt(k.api_key_enc), k.model), t
+            return build(k.provider, decrypt(k.api_key_enc), k.model), name
     return get_provider(), "server"
 
 
 def run_structured_usage(db: Db, *, workspace_id: uuid.UUID, user_id: uuid.UUID, feature: str, schema: type[T], system: str, prompt: str, max_tokens: int = 3000, tier: str = "paid") -> tuple[T, Usage, str]:
-    provider, used = provider_for(db, workspace_id, tier)
+    provider, used = provider_for(db, workspace_id, user_id, tier)
     try:
         out, usage = provider.generate(system=system, prompt=prompt, schema=schema, max_tokens=max_tokens)
     except ApiError:
