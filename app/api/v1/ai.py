@@ -1,0 +1,149 @@
+import uuid
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, StringConstraints
+from sqlalchemy import select
+from sqlalchemy.orm import Session as Db
+
+from app.ai import provider_for, run_structured_usage, workspace_key
+from app.ai.agents import AGENTS, _RULES, build_prompt
+from app.ai.providers import MODEL_RE, PROVIDERS
+from app.api.deps import audit, current_user, membership
+from app.core.crypto import encrypt
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.ai.agents import CustomOut
+from app.models import AiKey, Brand, BrandKnowledgeProfile, Competitor, User, WorkspaceMember
+from app.services import web
+from app.services.errors import ApiError
+
+router = APIRouter(prefix="/workspaces/{workspace_id}/ai", tags=["ai"])
+view = membership("workspace.view")
+manage = membership("workspace.update")
+use = membership("research.write")
+Tier = Literal["free", "paid"]
+
+
+@router.get("/agents")
+def agents(m: WorkspaceMember = Depends(view)):
+    return [{"id": a.id, "label": a.label, "description": a.description, "tier": a.tier, "soon": a.soon} for a in AGENTS.values()]
+
+
+@router.get("/settings")
+def get_settings_(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
+    s = get_settings()
+    server = any((s.anthropic_api_key, s.gemini_api_key, s.groq_api_key, s.openrouter_api_key))
+    tiers = {}
+    for t in ("free", "paid"):
+        k = workspace_key(db, m.workspace_id, t)
+        tiers[t] = {"provider": k.provider, "model": k.model or PROVIDERS[k.provider]["model"]} if k else None  # the key itself is never returned
+    return {"providers": [{"id": i, **{k: v for k, v in p.items() if k != "model"}, "default_model": p["model"]} for i, p in PROVIDERS.items()], "tiers": tiers, "server_default": server}
+
+
+class KeyIn(BaseModel):
+    provider: Literal["gemini", "groq", "openrouter", "anthropic"]
+    model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
+    api_key: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""  # blank = keep the stored key
+
+
+@router.put("/settings/{tier}")
+def put_key(tier: Tier, body: KeyIn, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    if body.model and not MODEL_RE.match(body.model):
+        raise ApiError(422, "validation_error", "Model name has invalid characters")
+    k = workspace_key(db, m.workspace_id, tier)
+    if body.api_key:
+        enc = encrypt(body.api_key)
+    elif k and k.provider == body.provider:
+        enc = k.api_key_enc
+    else:
+        raise ApiError(422, "validation_error", "Enter an API key")
+    if k:
+        k.provider, k.model, k.api_key_enc = body.provider, body.model, enc
+    else:
+        db.add(AiKey(workspace_id=m.workspace_id, tier=tier, provider=body.provider, model=body.model, api_key_enc=enc))
+    audit(db, "ai.key_saved", user, m.workspace_id, tier=tier, provider=body.provider)
+    return {"ok": True}
+
+
+@router.delete("/settings/{tier}", status_code=204)
+def delete_key(tier: Tier, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    k = workspace_key(db, m.workspace_id, tier)
+    if k:
+        db.delete(k)
+        audit(db, "ai.key_removed", user, m.workspace_id, tier=tier)
+
+
+class RunIn(BaseModel):
+    topic: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]  # the user's own prompt for the custom agent
+    platform: Literal["any", "instagram", "facebook", "linkedin", "youtube", "tiktok"] = "any"
+    tone: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
+    instructions: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+    brand_id: uuid.UUID | None = None
+
+
+@router.post("/agents/{agent_id}")
+def run_agent(agent_id: str, body: RunIn, m: WorkspaceMember = Depends(use), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    agent = AGENTS.get(agent_id)
+    if not agent:
+        raise ApiError(404, "not_found", "Unknown agent")
+    if agent.soon:
+        raise ApiError(409, "coming_soon", "This tool is coming soon. It needs a paid AI model for good results.")
+    if agent.id not in ("custom", "repurpose", "replies") and len(body.topic) > 500:
+        raise ApiError(422, "validation_error", "Topic must be 500 characters or fewer")
+    brand = None
+    if body.brand_id:
+        b = db.scalar(select(Brand).where(Brand.id == body.brand_id, Brand.workspace_id == m.workspace_id))
+        if not b:
+            raise ApiError(404, "not_found", "Brand not found")
+        prof = db.scalar(select(BrandKnowledgeProfile).where(BrandKnowledgeProfile.brand_id == b.id))
+        d = (prof.data if prof else {}) or {}
+        brand = {"name": b.name, **{k: d.get(k) for k in ("business_description", "industry", "target_audience", "brand_positioning", "tone_of_voice", "content_themes") if d.get(k)}}
+    out, usage, used = run_structured_usage(
+        db, workspace_id=m.workspace_id, user_id=user.id, feature=f"agent.{agent.id}", schema=agent.schema, system=agent.system,
+        prompt=build_prompt(agent.task, topic=body.topic, platform=body.platform, tone=body.tone, brand=brand, instructions=body.instructions, custom=agent.id == "custom"), max_tokens=agent.max_tokens, tier=agent.tier,
+    )
+    return {"agent": agent.id, "result": out.model_dump(), "ai_generated": True, "model": usage.model, "key_used": used}
+
+
+TASKS = {
+    "research": "For each competitor, write a research brief: what they appear to offer, who they target, how they position themselves, their tone, and the content angles they seem to use.",
+    "compare": "Compare my brand with each competitor side by side: positioning, offer, audience, tone and content approach. Finish with a short 'where we differ' list.",
+    "outperform": "Give me a practical plan to outperform these competitors on social media: gaps they leave open, 5 angles to own, content formats to lean on, and a first-30-days action list.",
+}
+
+
+class CompIn(BaseModel):
+    brand_id: uuid.UUID
+    competitor_ids: list[uuid.UUID] = []  # empty = all of the brand's competitors
+
+
+@router.post("/competitors/{mode}")
+def competitor_ai(mode: Literal["research", "compare", "outperform"], body: CompIn, m: WorkspaceMember = Depends(use), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    """Grounded only in what the user stored plus each competitor's public website text; no invented numbers."""
+    b = db.scalar(select(Brand).where(Brand.id == body.brand_id, Brand.workspace_id == m.workspace_id))
+    if not b:
+        raise ApiError(404, "not_found", "Brand not found")
+    q = select(Competitor).where(Competitor.brand_id == b.id, Competitor.workspace_id == m.workspace_id).limit(5)
+    if body.competitor_ids:
+        q = q.where(Competitor.id.in_(body.competitor_ids))
+    comps = db.scalars(q).all()
+    if not comps:
+        raise ApiError(422, "no_competitors", "Add at least one competitor to this brand first")
+    prof = db.scalar(select(BrandKnowledgeProfile).where(BrandKnowledgeProfile.brand_id == b.id))
+    mine = {k: v for k, v in ((prof.data if prof else {}) or {}).items() if v and k in ("business_description", "industry", "target_audience", "brand_positioning", "tone_of_voice", "content_themes")}
+    parts = [TASKS[mode], f"MY BRAND: {b.name}. {b.description}\n{mine}"]
+    for c in comps:
+        site = ""
+        if c.website:
+            try:  # ponytail: sequential crawl (a few seconds per site); fine for <=5 competitors
+                pages, _ = web.crawl(c.website, max_pages=2, text_limit=2500)
+                site = "\n".join(f"{p.title}: {p.text}" for p in pages if p.text)[:5000]
+            except Exception:
+                site = ""
+        handles = ", ".join(f"{p.platform} {p.handle}" for p in c.profiles)
+        parts.append(f"COMPETITOR: {c.name}\nIndustry: {c.industry}\nNotes: {c.description}\nSocial profiles: {handles or 'none'}\nWebsite text: {site or 'not available'}")
+    parts.append("Use only the information above. Where it is missing, say so instead of guessing. Plain text with short headings, no markdown tables.")
+    out, usage, used = run_structured_usage(db, workspace_id=m.workspace_id, user_id=user.id, feature=f"competitors.{mode}", schema=CustomOut, system=_RULES,
+                                            prompt="\n\n".join(parts), max_tokens=3500, tier="free")
+    return {"mode": mode, "text": out.text, "model": usage.model, "key_used": used, "competitors": [c.name for c in comps]}
