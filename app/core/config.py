@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     openrouter_api_key: str = ""
     youtube_api_key: str = ""
+    purge_old_calendars: bool = True  # delete a calendar once its last date is in an earlier month
     news_country: str = "IN"  # region for "live trends" headlines (Google News)
     news_lang: str = "en"
 

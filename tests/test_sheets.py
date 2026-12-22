@@ -64,7 +64,7 @@ def full_import(client, h, wid, cid, data, tweak=None):
 
 def test_create_calendar_manually_edit_cells_and_custom_columns(client):
     h, wid = setup_ws(client)
-    cal = mk(client, h, wid, "instagram", "Doctor")
+    cal = mk(client, h, wid, "instagram", "Brand plan")
     assert cal["layout"] == "sheet"
     sh = client.get(f"{P(wid)}/calendars/{cal['id']}/sheet", headers=h).json()
     tab = sh["sheets"][0]
@@ -95,7 +95,7 @@ def test_create_calendar_manually_edit_cells_and_custom_columns(client):
     assert client.delete(f"{P(wid)}/sheets/{sid}/columns/{c['key']}", headers=h).status_code == 204
     assert c["key"] not in client.get(f"{P(wid)}/sheets/{sid}/rows", headers=h).json()[0]["cells"]
     # insert between + delete + restore (what undo does)
-    mid = client.post(f"{P(wid)}/sheets/{sid}/ops", headers=h, json={"ops": [{"op": "add", "after": a, "cells": {cols["Hook/Topic"]: "between"}}]}).json()["rows"][0]
+    mid = client.post(f"{P(wid)}/sheets/{sid}/ops", headers=h, json={"ops": [{"op": "add", "after": a, "cells": {cols["Topic"]: "between"}}]}).json()["rows"][0]
     ids = [r["id"] for r in client.get(f"{P(wid)}/sheets/{sid}/rows", headers=h).json()]
     assert ids == [a, mid["id"], b]
     client.post(f"{P(wid)}/sheets/{sid}/ops", headers=h, json={"ops": [{"op": "delete", "id": mid["id"]}]})
@@ -210,7 +210,7 @@ def test_duplicate_calendar_reuses_structure_and_isolation(client):
 
 
 def test_templates_and_coerce():
-    assert {"instagram", "monthly", "story", "doctor", "campaign", "custom"} <= set(S.TEMPLATES)
+    assert {"instagram", "monthly", "story", "expert", "campaign", "custom"} <= set(S.TEMPLATES)
     col = lambda t, **k: {"type": t, **k}  # noqa: E731
     assert S.coerce(col("date"), "01/12/2026") == ("2026-12-01", None)
     assert S.coerce(col("checkbox"), "yes") == (True, None) and S.coerce(col("number"), "1,200")[0] == 1200
@@ -266,3 +266,23 @@ def test_real_workbook_roundtrip_loses_nothing(client):
                     assert t.cell(r, c).hyperlink and t.cell(r, c).hyperlink.target == lk.target, (s.title, r, c)
                 n_cmp += v is not None
         assert n_cmp > 0
+
+
+def test_old_month_rows_are_purged(client):
+    from datetime import date
+
+    from app.db.session import get_db
+    from app.main import app
+    from app.models import Calendar, SheetRow
+    from app.services.retention import purge_expired
+
+    h, wid = setup_ws(client)
+    cid = client.post(f"{P(wid)}/sheet-calendars", headers=h, json={"name": "Plan", "template": "instagram"}).json()["id"]
+    tab = client.get(f"{P(wid)}/calendars/{cid}/sheet", headers=h).json()["sheets"][0]
+    dk = next(c["key"] for c in tab["columns"] if c["name"] == "Date")
+    # Nov row, an undated row that inherits Nov, then a Dec row
+    ops = [{"op": "add", "cells": {dk: "2026-11-30"}}, {"op": "add", "cells": {}}, {"op": "add", "cells": {dk: "2026-12-02"}}]
+    assert client.post(f"{P(wid)}/sheets/{tab['id']}/ops", headers=h, json={"ops": ops}).status_code == 200
+    db = next(app.dependency_overrides[get_db]())
+    assert purge_expired(db, date(2026, 12, 15)) == 2
+    assert [r.cells.get(dk) for r in db.query(SheetRow).all()] == ["2026-12-02"] and db.query(Calendar).count() == 1

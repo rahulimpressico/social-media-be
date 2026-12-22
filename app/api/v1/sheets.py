@@ -137,7 +137,7 @@ def _cal_dict(db: Db, c: Calendar) -> dict:
 class NewSheetCal(BaseModel):
     name: Name
     brand_id: uuid.UUID | None = None
-    template: Literal["instagram", "monthly", "story", "doctor", "campaign", "custom", "none"] = "instagram"
+    template: Literal["instagram", "monthly", "story", "expert", "campaign", "custom", "none"] = "instagram"
     description: Annotated[str, StringConstraints(max_length=2000)] = ""
 
 
@@ -193,7 +193,7 @@ def get_sheet(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db
 
 class TabIn(BaseModel):
     name: Name
-    template: Literal["instagram", "monthly", "story", "doctor", "campaign", "custom", "none"] = "custom"
+    template: Literal["instagram", "monthly", "story", "expert", "campaign", "custom", "none"] = "custom"
 
 
 @router.post("/calendars/{calendar_id}/sheets", status_code=201)

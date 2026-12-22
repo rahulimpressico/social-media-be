@@ -48,3 +48,19 @@ def test_change_password_and_sessions(client):
     assert client.post(f"{A}/me/password", headers=h, json={"current_password": PW, "new_password": "brand-new-password"}).status_code == 204
     s = client.get(f"{A}/me/sessions", headers=h).json()
     assert len(s) == 1 and s[0]["current"]
+
+
+def test_render_without_database_url_fails_with_a_clear_message(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+    from app.core.config import Settings
+
+    base = dict(jwt_secret="x" * 32, encryption_key="y")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)  # the test suite itself sets one
+    with pytest.raises(ValidationError, match="DATABASE_URL is not set"):
+        Settings(_env_file=None, **base)
+    ok = Settings(_env_file=None, database_url="postgres://u:p@dpg-abc.render.com/db", **base)
+    assert ok.database_url == "postgresql+psycopg://u:p@dpg-abc.render.com/db"  # Render's URL scheme is accepted
+    monkeypatch.delenv("RENDER")
+    assert "localhost" in Settings(_env_file=None, **base).database_url  # local dev keeps its default

@@ -1,6 +1,6 @@
 import os
 
-os.environ.update(JWT_SECRET="test-secret-test-secret-test-secret", RATE_LIMIT_ENABLED="false", DATABASE_URL="sqlite://", ENCRYPTION_KEY="kpjj_PJCnukaUBbKVinBCgk_f_Kh2qxOIRnVDMpX_-o=", MEDIA_DIR="/tmp/smm-test-media", MAX_FAILED_LOGINS="3", ANTHROPIC_API_KEY="", GEMINI_API_KEY="", GROQ_API_KEY="", OPENROUTER_API_KEY="")
+os.environ.update(JWT_SECRET="test-secret-test-secret-test-secret", RATE_LIMIT_ENABLED="false", DATABASE_URL="sqlite://", ENCRYPTION_KEY="kpjj_PJCnukaUBbKVinBCgk_f_Kh2qxOIRnVDMpX_-o=", MEDIA_DIR="/tmp/smm-test-media", MAX_FAILED_LOGINS="3", PURGE_OLD_CALENDARS="false", ANTHROPIC_API_KEY="", GEMINI_API_KEY="", GROQ_API_KEY="", OPENROUTER_API_KEY="")
 
 import uuid
 
