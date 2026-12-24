@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, date, datetime
 
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy import CheckConstraint, JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, Uuid, text
+from sqlalchemy import CheckConstraint, JSON, LargeBinary, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
@@ -63,8 +63,33 @@ class WorkspaceMember(_Mixin, Base):
     __table_args__ = (UniqueConstraint("workspace_id", "user_id"),)
     workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    role: Mapped[str] = mapped_column(String(20))
-    user: Mapped[User] = relationship(lazy="joined")
+    role: Mapped[str] = mapped_column(String(40))  # a system Role key or a custom RoleDef.key
+    team_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("teams.id", ondelete="SET NULL"), index=True)
+    manager_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))  # the user who manages this member
+    overrides: Mapped[dict] = mapped_column(JSON, default=dict)  # {"tasks.delete": true, "reports.view": false}: individual grants/denies on top of the role
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # workspace-level account status
+    brand_ids: Mapped[list | None] = mapped_column(JSON)  # clients this member may access; None = unrestricted (legacy members)
+    campaign_ids: Mapped[list | None] = mapped_column(JSON)  # projects (campaigns) this member may access; None = unrestricted
+    user: Mapped[User] = relationship(lazy="joined", foreign_keys=[user_id])
+
+
+class Team(_Mixin, Base):
+    __tablename__ = "teams"
+    __table_args__ = (UniqueConstraint("workspace_id", "name"),)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    manager_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    lead_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class RoleDef(_Mixin, Base):
+    """Per-workspace role definition: a custom role, or an edit of a system role's default permissions."""
+    __tablename__ = "roles"
+    __table_args__ = (UniqueConstraint("workspace_id", "key"),)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(40))
+    name: Mapped[str] = mapped_column(String(80))
+    permissions: Mapped[list] = mapped_column(JSON, default=list)
 
 
 class ActivityLog(_Mixin, Base):
@@ -475,3 +500,32 @@ class UserAiKey(_Mixin, Base):
     provider: Mapped[str] = mapped_column(String(20))
     model: Mapped[str] = mapped_column(String(80), default="")
     api_key_enc: Mapped[str] = mapped_column(String(1000))
+
+
+class Comment(_Mixin, Base):
+    """A note on any record (post, sheet row, idea, task ...). Review steps are comments too: the latest non-'comment' kind is the record's review state."""
+    __tablename__ = "comments"
+    __table_args__ = (Index("ix_comments_rec", "workspace_id", "rec_type", "rec_id"),)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    rec_type: Mapped[str] = mapped_column(String(20))
+    rec_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(20), default="comment")  # comment | review_requested | approved | changes_requested
+    body: Mapped[str] = mapped_column(String(2000), default="")
+
+
+class Notification(_Mixin, Base):
+    __tablename__ = "notifications"
+    __table_args__ = (Index("ix_notifications_user", "user_id", "workspace_id", "read_at"),)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    text: Mapped[str] = mapped_column(String(300))
+    href: Mapped[str] = mapped_column(String(200), default="")
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StoredFile(_Mixin, Base):
+    """File bytes kept in the database (MEDIA_BACKEND=db), so uploads survive redeploys on hosts with an ephemeral disk."""
+    __tablename__ = "stored_files"
+    key: Mapped[str] = mapped_column(String(200), unique=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary)

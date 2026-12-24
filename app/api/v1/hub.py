@@ -28,13 +28,13 @@ Type = Literal[tuple(L.KINDS)]  # type: ignore[valid-type]
 # ---------------- links ----------------
 @router.get("/links")
 def get_links(type: Type, id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    L._get(db, m.workspace_id, type, id)
-    return L.linked(db, m.workspace_id, type, id)
+    L._get(db, m.workspace_id, type, id, m)
+    return L.linked(db, m.workspace_id, type, id, m)
 
 
 @router.get("/links/search")
 def search_links(type: Type, q: str = Query("", max_length=100), m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    return L.titles(db, m.workspace_id, type, q)
+    return L.titles(db, m.workspace_id, type, q, m=m)
 
 
 class LinkIn(BaseModel):
@@ -46,8 +46,8 @@ class LinkIn(BaseModel):
 
 @router.post("/links", status_code=201)
 def add_link(body: LinkIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    L.link(db, m.workspace_id, (body.a_type, body.a_id), (body.b_type, body.b_id), user)
-    return L.linked(db, m.workspace_id, body.a_type, body.a_id)
+    L.link(db, m.workspace_id, (body.a_type, body.a_id), (body.b_type, body.b_id), user, m)
+    return L.linked(db, m.workspace_id, body.a_type, body.a_id, m)
 
 
 @router.delete("/links/{link_id}", status_code=204)
@@ -61,7 +61,7 @@ def remove_link(link_id: uuid.UUID, m: WorkspaceMember = Depends(write), db: Db 
 # ---------------- conversions: reference -> idea -> calendar post ----------------
 @router.post("/references/{rid}/to-idea", status_code=201)
 def reference_to_idea(rid: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    r = L._get(db, m.workspace_id, "reference", rid)
+    r = L._get(db, m.workspace_id, "reference", rid, m)
     plat = r.platform if r.platform in ("instagram", "facebook", "linkedin", "youtube", "tiktok") else "other"
     idea = ContentIdea(workspace_id=m.workspace_id, created_by=user.id, title=r.title, description=r.description, platform=plat, creative_instructions=r.observations[:4000], tags=list(r.tags), brand_id=r.brand_id)
     db.add(idea)
@@ -78,8 +78,8 @@ class ToCalendar(BaseModel):
 
 @router.post("/ideas/{iid}/to-calendar", status_code=201)
 def idea_to_calendar(iid: uuid.UUID, body: ToCalendar, m: WorkspaceMember = Depends(membership("calendar.write")), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    idea = L._get(db, m.workspace_id, "idea", iid)
-    cal = cal_api._cal(db, m.workspace_id, body.calendar_id)
+    idea = L._get(db, m.workspace_id, "idea", iid, m)
+    cal = cal_api._cal(db, m, body.calendar_id)
     ptype = idea.format if idea.format in ("reel", "carousel", "image", "story", "video", "text") else "image"
     plat = idea.platform if idea.platform in ("instagram", "facebook", "linkedin", "youtube", "tiktok", "x", "pinterest") else "other"
     entry = cal_api._new_entry(db, cal, user, {"planned_date": body.planned_date, "post_type": ptype, "platforms": [plat], "hook": idea.hook or idea.title, "description": idea.description,

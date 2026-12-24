@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     jwt_secret: str  # required: no default so a missing secret fails loudly
     encryption_key: str  # Fernet key; encrypts OAuth tokens at rest
     media_dir: str = "./media"
+    media_backend: str = "db"  # db = file bytes in the database (survives redeploys); disk = MEDIA_DIR (needs a persistent volume)
     access_token_minutes: int = 15
     refresh_token_days: int = 30
     cors_origins: list[str] = ["http://localhost:5173"]

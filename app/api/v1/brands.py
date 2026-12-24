@@ -19,8 +19,8 @@ from app.services.errors import ApiError
 from app.services.profile_urls import normalize_website
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/brands", tags=["brands"])
-view = membership("workspace.view")
-manage = membership("brands.manage")
+view = membership("clients.view")
+manage = membership("clients.edit")
 research = membership("research.write")
 
 
@@ -50,7 +50,7 @@ class BrandOut(Out):
 
 def get_brand(db: Db, m: WorkspaceMember, brand_id: uuid.UUID) -> Brand:
     b = db.get(Brand, brand_id)
-    if not b or b.workspace_id != m.workspace_id:
+    if not b or b.workspace_id != m.workspace_id or (m.scope is not None and b.id not in m.scope):
         raise ApiError(404, "not_found", "Brand not found")
     return b
 
@@ -63,11 +63,11 @@ def _out(db: Db, b: Brand) -> BrandOut:
 
 @router.get("", response_model=list[BrandOut])
 def brands(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    return [_out(db, b) for b in db.scalars(select(Brand).where(Brand.workspace_id == m.workspace_id).order_by(Brand.name))]
+    return [_out(db, b) for b in db.scalars(select(Brand).where(Brand.workspace_id == m.workspace_id, *([Brand.id.in_(m.scope)] if m.scope is not None else [])).order_by(Brand.name))]
 
 
 @router.post("", response_model=BrandOut, status_code=201)
-def create_brand(body: BrandIn, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def create_brand(body: BrandIn, m: WorkspaceMember = Depends(membership("clients.create")), user: User = Depends(current_user), db: Db = Depends(get_db)):
     if db.scalar(select(Brand.id).where(Brand.workspace_id == m.workspace_id, Brand.name == body.name)):
         raise ApiError(409, "duplicate", "A brand with that name already exists")
     b = Brand(workspace_id=m.workspace_id, name=body.name, website=normalize_website(body.website), industry=body.industry, description=body.description)
@@ -96,7 +96,7 @@ def update(brand_id: uuid.UUID, body: BrandPatch, m: WorkspaceMember = Depends(m
 
 
 @router.delete("/{brand_id}", status_code=204)
-def delete_brand(brand_id: uuid.UUID, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def delete_brand(brand_id: uuid.UUID, m: WorkspaceMember = Depends(membership("clients.delete")), user: User = Depends(current_user), db: Db = Depends(get_db)):
     b = get_brand(db, m, brand_id)
     audit(db, "brand.deleted", user, m.workspace_id, name=b.name)
     db.delete(b)  # competitors and profile cascade

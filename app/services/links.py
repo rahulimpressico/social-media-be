@@ -11,6 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session as Db
 
 from app.models import (Brand, Calendar, CalendarEntry, Campaign, Competitor, ContentIdea, ItemVersion, MediaAsset, ModuleRelationship, ReferenceItem, ResearchItem, Strategy, Task, User, WorkNote)
+from app.services.access import visible
 from app.services.errors import ApiError
 
 
@@ -42,12 +43,13 @@ KINDS: dict[str, Kind] = {
 }
 
 
-def _get(db: Db, wid: uuid.UUID, t: str, i: uuid.UUID):
+def _get(db: Db, wid: uuid.UUID, t: str, i: uuid.UUID, m=None):
+    """`m` (the caller's membership) hides records outside their client scope."""
     k = KINDS.get(t)
     if not k:
         raise ApiError(422, "validation_error", f"Unknown record type '{t}'")
     o = db.get(k.model, i)
-    if not o or o.workspace_id != wid:
+    if not o or o.workspace_id != wid or (m is not None and not visible(db, m, o)):
         raise ApiError(404, "not_found", f"{k.label} not found")
     return o
 
@@ -57,11 +59,11 @@ def _ordered(a: tuple[str, uuid.UUID], b: tuple[str, uuid.UUID]):
     return (a, b) if (a[0], str(a[1])) <= (b[0], str(b[1])) else (b, a)
 
 
-def link(db: Db, wid: uuid.UUID, a: tuple[str, uuid.UUID], b: tuple[str, uuid.UUID], user: User | None = None) -> ModuleRelationship:
+def link(db: Db, wid: uuid.UUID, a: tuple[str, uuid.UUID], b: tuple[str, uuid.UUID], user: User | None = None, m=None) -> ModuleRelationship:
     if a == b:
         raise ApiError(422, "validation_error", "A record can't be linked to itself")
-    _get(db, wid, *a)
-    _get(db, wid, *b)
+    _get(db, wid, *a, m=m)
+    _get(db, wid, *b, m=m)
     (at, ai), (bt, bi) = _ordered(a, b)
     row = db.scalar(select(ModuleRelationship).where(ModuleRelationship.workspace_id == wid, ModuleRelationship.a_type == at, ModuleRelationship.a_id == ai, ModuleRelationship.b_type == bt, ModuleRelationship.b_id == bi))
     if not row:
@@ -71,7 +73,7 @@ def link(db: Db, wid: uuid.UUID, a: tuple[str, uuid.UUID], b: tuple[str, uuid.UU
     return row
 
 
-def linked(db: Db, wid: uuid.UUID, t: str, i: uuid.UUID) -> list[dict]:
+def linked(db: Db, wid: uuid.UUID, t: str, i: uuid.UUID, m=None) -> list[dict]:
     """Everything linked to a record, with a title and an app URL for each. Links to deleted records are pruned here."""
     rows = db.scalars(select(ModuleRelationship).where(ModuleRelationship.workspace_id == wid, or_(
         (ModuleRelationship.a_type == t) & (ModuleRelationship.a_id == i), (ModuleRelationship.b_type == t) & (ModuleRelationship.b_id == i)))).all()
@@ -83,6 +85,8 @@ def linked(db: Db, wid: uuid.UUID, t: str, i: uuid.UUID) -> list[dict]:
         if not o or o.workspace_id != wid:
             db.delete(r)
             continue
+        if m is not None and not visible(db, m, o):
+            continue  # linked record belongs to a client this member can't see
         out.append({"link_id": r.id, "type": ot, "id": oi, "label": k.label, "title": k.title(o), "href": k.href(o)})
     return sorted(out, key=lambda x: (x["label"], x["title"].lower()))
 
@@ -92,13 +96,13 @@ def purge(db: Db, t: str, i: uuid.UUID) -> None:
         db.delete(r)
 
 
-def titles(db: Db, wid: uuid.UUID, t: str, q: str, limit: int = 20) -> list[dict]:
+def titles(db: Db, wid: uuid.UUID, t: str, q: str, limit: int = 20, m=None) -> list[dict]:
     k = KINDS.get(t)
     if not k:
         raise ApiError(422, "validation_error", f"Unknown record type '{t}'")
     rows = db.scalars(select(k.model).where(k.model.workspace_id == wid).order_by(k.model.created_at.desc()).limit(300))
     ql = q.strip().lower()
-    return [{"id": o.id, "title": k.title(o)} for o in rows if not ql or ql in k.title(o).lower()][:limit]
+    return [{"id": o.id, "title": k.title(o)} for o in rows if (not ql or ql in k.title(o).lower()) and (m is None or visible(db, m, o))][:limit]
 
 
 # ---- version history ----

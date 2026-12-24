@@ -7,7 +7,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session as Db
 
-from app.core.permissions import Role, can
+from app.core.permissions import ALL, LEGACY
+from app.services.access import brand_scope, effective
 from app.db.session import get_db
 from app.core.security import decode_access_token
 from app.models import ActivityLog, Session, User, WorkspaceMember
@@ -45,13 +46,20 @@ def super_admin(user: User = Depends(current_user)) -> User:
 
 def membership(perm: str) -> Callable:
     """Dependency factory: resolves the caller's membership in {workspace_id} and enforces a permission.
-    Non-members get 404 (don't leak that the workspace exists)."""
+    Non-members get 404 (don't leak that the workspace exists). Sets `m.perms` (effective set) and `m.scope` (client ids or None)."""
+    perm = LEGACY.get(perm, perm)
+    if perm not in ALL:
+        raise ValueError(f"unknown permission {perm}")
 
     def dep(workspace_id: uuid.UUID, user: User = Depends(current_user), db: Db = Depends(get_db)) -> WorkspaceMember:
         m = db.scalar(select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.user_id == user.id))
         if not m:
             raise ApiError(404, "not_found", "Workspace not found")
-        if not can(Role(m.role), perm):
+        if not m.active:
+            raise ApiError(403, "deactivated", "Your account is deactivated in this workspace")
+        m.perms = effective(db, m)  # resolved from the DB on every request, so changes apply immediately
+        m.scope = brand_scope(m)
+        if perm not in m.perms:
             raise ApiError(403, "forbidden", "You don't have permission to do that")
         return m
 

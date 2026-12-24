@@ -1,13 +1,24 @@
-"""Local-disk media storage behind three functions, so an S3/GCS backend can replace this file without touching callers."""
+"""Media storage behind four functions (save, delete, response, save_document): database rows by default, local disk optionally.
+An S3/GCS backend can replace this file without touching callers."""
 import uuid
 from pathlib import Path
 from typing import BinaryIO
 
+from fastapi.responses import FileResponse, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session as Db
+
 from app.core.config import get_settings
+from app.models import StoredFile
 from app.services.errors import ApiError
 
 # Content type is decided by sniffing the bytes, never by the client's filename or header.
 IMAGE_MAX, VIDEO_MAX = 10 * 1024 * 1024, 200 * 1024 * 1024
+DB_VIDEO_MAX = 25 * 1024 * 1024  # whole files are held in memory and in Postgres, so videos are capped lower than on disk
+
+
+def _db_mode() -> bool:
+    return get_settings().media_backend == "db"
 
 
 def sniff(head: bytes) -> tuple[str, str] | None:
@@ -28,15 +39,21 @@ def _path(key: str) -> Path:
     return Path(get_settings().media_dir) / key
 
 
-def save(workspace_id: uuid.UUID, f: BinaryIO) -> tuple[str, str, int]:
+def save(workspace_id: uuid.UUID, f: BinaryIO, db: Db) -> tuple[str, str, int]:
     """Validates + streams to disk. Returns (storage_key, mime, size)."""
     head = f.read(16)
     kind = sniff(head)
     if not kind:
         raise ApiError(415, "unsupported_type", "Only JPEG, PNG, GIF, WebP, MP4 and MOV files are allowed")
     mime, ext = kind
-    limit = IMAGE_MAX if mime.startswith("image/") else VIDEO_MAX
+    limit = IMAGE_MAX if mime.startswith("image/") else (DB_VIDEO_MAX if _db_mode() else VIDEO_MAX)
     key = f"{workspace_id}/{uuid.uuid4().hex}.{ext}"
+    if _db_mode():
+        data = head + f.read(limit - len(head) + 1)
+        if len(data) > limit:
+            raise ApiError(413, "too_large", f"File exceeds the {limit // (1024 * 1024)} MB limit for {mime.split('/')[0]}s")
+        db.add(StoredFile(key=key, data=data))
+        return key, mime, len(data)
     p = _path(key)
     p.parent.mkdir(parents=True, exist_ok=True)
     size = len(head)
@@ -54,14 +71,22 @@ def save(workspace_id: uuid.UUID, f: BinaryIO) -> tuple[str, str, int]:
     return key, mime, size
 
 
-def open_path(key: str) -> Path:
+def response(key: str, db: Db, media_type: str, filename: str | None = None, headers: dict | None = None):
+    """Serves a stored file, from the database or the disk."""
+    row = db.scalar(select(StoredFile).where(StoredFile.key == key))
+    if row:
+        h = dict(headers or {})
+        if filename:
+            h["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return Response(row.data, media_type=media_type, headers=h)
     p = _path(key).resolve()
-    if not p.is_relative_to(Path(get_settings().media_dir).resolve()):
+    if not p.is_relative_to(Path(get_settings().media_dir).resolve()) or not p.exists():
         raise ApiError(404, "not_found", "File not found")
-    return p
+    return FileResponse(p, media_type=media_type, filename=filename, headers=headers)
 
 
-def delete(key: str) -> None:
+def delete(key: str, db: Db) -> None:
+    db.query(StoredFile).filter(StoredFile.key == key).delete()
     _path(key).unlink(missing_ok=True)
 
 
@@ -70,7 +95,7 @@ DOC_MAX = 15 * 1024 * 1024
 _DOC_MIME = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
 
 
-def save_document(workspace_id: uuid.UUID, f: BinaryIO, filename: str) -> tuple[str, str, int]:
+def save_document(workspace_id: uuid.UUID, f: BinaryIO, filename: str, db: Db) -> tuple[str, str, int]:
     import io
     import zipfile
 
@@ -90,6 +115,9 @@ def save_document(workspace_id: uuid.UUID, f: BinaryIO, filename: str) -> tuple[
     if not ok:
         raise ApiError(415, "unsupported_type", "Only valid PDF, DOCX and XLSX files are allowed")
     key = f"{workspace_id}/docs/{uuid.uuid4().hex}.{ext}"
+    if _db_mode():
+        db.add(StoredFile(key=key, data=data))
+        return key, _DOC_MIME[ext], len(data)
     p = _path(key)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(data)

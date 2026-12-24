@@ -10,7 +10,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as Db
 
 from app.api.deps import audit, current_user, membership
-from app.core.permissions import Role, can
 from app.db.session import get_db
 from app.models import Brand, Calendar, CalendarEntry, Competitor, MediaAsset, Note, User, WorkspaceMember
 from app.schemas import Out
@@ -119,7 +118,7 @@ def _own(db: Db, m: WorkspaceMember, user: User, nid: uuid.UUID) -> Note:
     n = db.get(Note, nid)
     if not n or n.workspace_id != m.workspace_id:
         raise ApiError(404, "not_found", "Note not found")
-    if n.created_by != user.id and not can(Role(m.role), "brands.manage"):  # authors, or Social Media Managers and above
+    if n.created_by != user.id and "calendar.manage" not in m.perms:  # authors, or anyone who manages the calendar
         raise ApiError(403, "forbidden", "You can only change your own notes")
     return n
 

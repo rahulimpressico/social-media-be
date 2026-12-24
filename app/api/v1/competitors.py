@@ -12,11 +12,12 @@ from app.api.v1.brands import get_brand
 from app.db.session import get_db
 from app.models import Competitor, CompetitorPlatformProfile, User, WorkspaceMember
 from app.schemas import Name, Out
+from app.services.access import visible
 from app.services.errors import ApiError
 from app.services.profile_urls import normalize_website, parse_profile
 
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["competitors"])
-view = membership("workspace.view")
+view = membership("clients.view")
 write = membership("research.write")
 
 
@@ -60,7 +61,7 @@ class ProfileIn(BaseModel):
 
 def _get(db: Db, m: WorkspaceMember, cid: uuid.UUID) -> Competitor:
     c = db.get(Competitor, cid)
-    if not c or c.workspace_id != m.workspace_id:
+    if not c or c.workspace_id != m.workspace_id or not visible(db, m, c):
         raise ApiError(404, "not_found", "Competitor not found")
     return c
 

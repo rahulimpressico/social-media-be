@@ -13,10 +13,10 @@ view = membership("workspace.view")
 
 
 @router.get("/workspaces/{workspace_id}/brands/export")
-def brands_export(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    brands = db.scalars(select(Brand).where(Brand.workspace_id == m.workspace_id).order_by(Brand.name)).all()
+def brands_export(m: WorkspaceMember = Depends(membership("clients.view")), db: Db = Depends(get_db)):
+    brands = [b for b in db.scalars(select(Brand).where(Brand.workspace_id == m.workspace_id).order_by(Brand.name)) if m.scope is None or b.id in m.scope]
     names = {b.id: b.name for b in brands}
-    comps = db.scalars(select(Competitor).where(Competitor.workspace_id == m.workspace_id).order_by(Competitor.name)).all()
+    comps = [c for c in db.scalars(select(Competitor).where(Competitor.workspace_id == m.workspace_id).order_by(Competitor.name)) if c.brand_id in names]
     n = {b.id: sum(1 for c in comps if c.brand_id == b.id) for b in brands}
     return xlsx_response("brands.xlsx", {
         "Brands": (["Name", "Website", "Industry", "Description", "Competitors"], [[b.name, b.website, b.industry, b.description, n[b.id]] for b in brands]),
@@ -26,7 +26,7 @@ def brands_export(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
 
 
 @router.get("/workspaces/{workspace_id}/members/export")
-def members_export(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
+def members_export(m: WorkspaceMember = Depends(membership("users.view")), db: Db = Depends(get_db)):
     rows = db.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == m.workspace_id).order_by(WorkspaceMember.created_at)).all()
     return xlsx_response("team.xlsx", {"Team": (["Name", "Email", "Role", "Joined"], [[r.user.full_name, r.user.email, r.role, r.created_at.date().isoformat()] for r in rows])})
 

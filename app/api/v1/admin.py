@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.models import MediaAsset, Session, User, Workspace, WorkspaceMember
 from app.core.security import hash_password
 from app.schemas import Name, Out, Password
+from app.services.access import role_exists
 from app.services.errors import ApiError
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(super_admin)])
@@ -20,7 +21,7 @@ router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(super_
 class MembershipOut(BaseModel):
     workspace_id: uuid.UUID
     workspace_name: str
-    role: Role
+    role: str
 
 
 class AdminUserOut(Out):
@@ -71,7 +72,7 @@ def _out(db: Db, u: User) -> AdminUserOut:
     return AdminUserOut(
         id=u.id, email=u.email, full_name=u.full_name, created_at=u.created_at, is_active=u.is_active, email_verified=u.email_verified,
         is_super_admin=u.is_super_admin, platform_role="SUPER_ADMIN" if u.is_super_admin else "USER",
-        memberships=[MembershipOut(workspace_id=m.workspace_id, workspace_name=n, role=Role(m.role)) for m, n in rows],
+        memberships=[MembershipOut(workspace_id=m.workspace_id, workspace_name=n, role=m.role) for m, n in rows],
     )
 
 
@@ -106,7 +107,7 @@ def create_user(body: UserCreate, me: User = Depends(super_admin), db: Db = Depe
     db.add(u)
     db.flush()
     if body.workspace_id:
-        db.add(WorkspaceMember(workspace_id=body.workspace_id, user_id=u.id, role=body.role.value))
+        db.add(WorkspaceMember(workspace_id=body.workspace_id, user_id=u.id, role=body.role))
     audit(db, "admin.user_created", me, body.workspace_id, target=str(u.id), email=email)
     db.flush()
     return _out(db, u)
@@ -115,7 +116,7 @@ def create_user(body: UserCreate, me: User = Depends(super_admin), db: Db = Depe
 @router.get("/users", response_model=AdminUserPage)
 def list_users(
     q: str = Query("", max_length=100), status: str = Query("all", pattern="^(all|active|inactive)$"),
-    role: str = Query("all", pattern="^(all|super_admin|owner|admin|manager|editor|viewer)$"),
+    role: str = Query("all", pattern="^(all|super_admin|owner|admin|manager|team_lead|editor|viewer)$"),
     limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0), db: Db = Depends(get_db),
 ):
     conds = []
@@ -178,22 +179,24 @@ def patch_user(user_id: uuid.UUID, body: UserPatch, me: User = Depends(super_adm
 @router.put("/users/{user_id}/memberships/{workspace_id}", response_model=AdminUserOut)
 def set_role(user_id: uuid.UUID, workspace_id: uuid.UUID, body: RoleIn, me: User = Depends(super_admin), db: Db = Depends(get_db)):
     u = _target(db, user_id)
+    if not role_exists(db, workspace_id, body.role):
+        raise ApiError(422, "validation_error", "Unknown role")
     m = db.scalar(select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.user_id == user_id))
     if not m:  # PUT is an upsert: this is how an admin adds an existing user to a workspace
         if not db.get(Workspace, workspace_id):
             raise ApiError(404, "not_found", "Workspace not found")
         if body.role == Role.owner:
             raise ApiError(400, "owner_immutable", "Add members as admin or lower")
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user_id, role=body.role.value))
-        audit(db, "admin.member_added", me, workspace_id, target=str(u.id), email=u.email, role=body.role.value)
+        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user_id, role=body.role))
+        audit(db, "admin.member_added", me, workspace_id, target=str(u.id), email=u.email, role=body.role)
         db.flush()
         return _out(db, u)
     if m.role == Role.owner and body.role != Role.owner:
         owners = db.scalar(select(func.count()).select_from(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.role == Role.owner))
         if owners <= 1:
             raise ApiError(409, "last_owner", "A workspace must keep at least one owner")
-    audit(db, "admin.role_changed", me, workspace_id, target=str(u.id), email=u.email, old=m.role, new=body.role.value)
-    m.role = body.role.value
+    audit(db, "admin.role_changed", me, workspace_id, target=str(u.id), email=u.email, old=m.role, new=body.role)
+    m.role = body.role
     return _out(db, u)
 
 

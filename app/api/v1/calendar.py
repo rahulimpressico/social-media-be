@@ -9,19 +9,19 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, field_validator
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session as Db
 
 from app.api.deps import audit, current_user, membership
-from app.core.permissions import Role, can
 from app.db.session import get_db
 from app.models import Brand, Calendar, CalendarEntry, CalendarEvent, MediaAsset, User, WorkspaceMember
 from app.schemas import Out
 from app.services import calendar_io as io_
+from app.services.access import visible
 from app.services.errors import ApiError
 
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["calendar"])
-view = membership("workspace.view")
+view = membership("calendar.view")
 write = membership("calendar.write")
 manage = membership("calendar.manage")
 
@@ -133,16 +133,16 @@ class CalendarPatch(BaseModel):
 
 
 # ---------------- helpers ----------------
-def _cal(db: Db, wid: uuid.UUID, cid: uuid.UUID) -> Calendar:
-    c = db.scalar(select(Calendar).where(Calendar.id == cid, Calendar.workspace_id == wid))
-    if not c:
+def _cal(db: Db, m: WorkspaceMember, cid: uuid.UUID) -> Calendar:
+    c = db.scalar(select(Calendar).where(Calendar.id == cid, Calendar.workspace_id == m.workspace_id))
+    if not c or (m.scope is not None and c.brand_id not in m.scope and c.created_by != m.user_id):  # out-of-scope client: indistinguishable from missing
         raise ApiError(404, "not_found", "Calendar not found")
     return c
 
 
-def _entry(db: Db, wid: uuid.UUID, eid: uuid.UUID) -> CalendarEntry:
-    e = db.scalar(select(CalendarEntry).where(CalendarEntry.id == eid, CalendarEntry.workspace_id == wid))
-    if not e:
+def _entry(db: Db, m: WorkspaceMember, eid: uuid.UUID) -> CalendarEntry:
+    e = db.scalar(select(CalendarEntry).where(CalendarEntry.id == eid, CalendarEntry.workspace_id == m.workspace_id))
+    if not e or not visible(db, m, e):
         raise ApiError(404, "not_found", "Post not found")
     return e
 
@@ -158,7 +158,7 @@ def _check_media(db: Db, wid: uuid.UUID, ids) -> None:
 
 
 def _approval(m: WorkspaceMember, cal: Calendar, status: str | None) -> None:
-    if cal.requires_approval and status == "approved" and not can(Role(m.role), "calendar.approve"):
+    if cal.requires_approval and status == "approved" and "approvals.approve" not in m.perms:
         raise ApiError(403, "approval_required", "This calendar requires approval: a manager must approve posts")
 
 
@@ -216,13 +216,15 @@ def _filtered(rows, platform: str | None, status: str | None):
 @router.get("/calendars")
 def list_calendars(m: WorkspaceMember = Depends(view), db: Db = Depends(get_db), brand_id: uuid.UUID | None = None):
     q = select(Calendar).where(Calendar.workspace_id == m.workspace_id)
+    if m.scope is not None:
+        q = q.where(or_(Calendar.brand_id.in_(m.scope), Calendar.created_by == m.user_id))
     if brand_id:
         q = q.where(Calendar.brand_id == brand_id)
     return _cal_out(db, list(db.scalars(q.order_by(Calendar.updated_at.desc()))))
 
 
 @router.post("/calendars", status_code=201)
-def create_calendar(body: CalendarIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def create_calendar(body: CalendarIn, m: WorkspaceMember = Depends(membership("calendar.create")), user: User = Depends(current_user), db: Db = Depends(get_db)):
     if body.start_date and body.end_date and body.end_date < body.start_date:
         raise ApiError(422, "validation_error", "End date must be on or after the start date")
     _check_brand(db, m.workspace_id, body.brand_id)
@@ -235,12 +237,12 @@ def create_calendar(body: CalendarIn, m: WorkspaceMember = Depends(write), user:
 
 @router.get("/calendars/{calendar_id}")
 def get_calendar(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    return _cal_out(db, [_cal(db, m.workspace_id, calendar_id)])[0]
+    return _cal_out(db, [_cal(db, m, calendar_id)])[0]
 
 
 @router.patch("/calendars/{calendar_id}")
 def patch_calendar(calendar_id: uuid.UUID, body: CalendarPatch, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     data = body.model_dump(exclude_unset=True)
     if "brand_id" in data:
         _check_brand(db, m.workspace_id, data["brand_id"])
@@ -254,21 +256,21 @@ def patch_calendar(calendar_id: uuid.UUID, body: CalendarPatch, m: WorkspaceMemb
 
 @router.delete("/calendars/{calendar_id}", status_code=204)
 def delete_calendar(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(manage), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     audit(db, "calendar.deleted", user, m.workspace_id, name=c.name)
     db.delete(c)
 
 
 @router.get("/calendars/{calendar_id}/history")
 def history(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    _cal(db, m.workspace_id, calendar_id)
+    _cal(db, m, calendar_id)
     rows = db.execute(select(CalendarEvent, User.full_name).outerjoin(User, User.id == CalendarEvent.user_id).where(CalendarEvent.calendar_id == calendar_id).order_by(CalendarEvent.created_at.desc()).limit(200)).all()
     return [{"id": e.id, "action": e.action, "summary": e.summary, "user": n or "Former member", "created_at": e.created_at} for e, n in rows]
 
 
 @router.get("/calendars/{calendar_id}/workload")
 def workload(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    _cal(db, m.workspace_id, calendar_id)
+    _cal(db, m, calendar_id)
     weeks: dict[date, dict] = defaultdict(lambda: {"total": 0, "by_status": defaultdict(int), "by_platform": defaultdict(int), "open_tasks": 0, "done_tasks": 0})
     for e in db.scalars(select(CalendarEntry).where(CalendarEntry.calendar_id == calendar_id)):
         w = weeks[e.planned_date - timedelta(days=e.planned_date.weekday())]
@@ -285,14 +287,14 @@ def workload(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db 
 @router.get("/calendars/{calendar_id}/entries", response_model=list[EntryOut])
 def list_entries(calendar_id: uuid.UUID, date_from: date | None = Query(None, alias="from"), date_to: date | None = Query(None, alias="to"), platform: str | None = None, status: str | None = None,
                  m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     rows = db.scalars(_range(select(CalendarEntry).where(CalendarEntry.calendar_id == c.id), date_from, date_to).limit(5000))
     return [_out(e, c.name) for e in _filtered(rows, platform, status)]
 
 
 @router.post("/calendars/{calendar_id}/entries", response_model=EntryOut, status_code=201)
 def create_entry(calendar_id: uuid.UUID, body: EntryIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     body.check()
     _approval(m, c, body.status)
     _check_media(db, m.workspace_id, body.media_ids)
@@ -304,8 +306,8 @@ def create_entry(calendar_id: uuid.UUID, body: EntryIn, m: WorkspaceMember = Dep
 
 @router.patch("/entries/{entry_id}", response_model=EntryOut)
 def patch_entry(entry_id: uuid.UUID, body: EntryPatch, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    e = _entry(db, m.workspace_id, entry_id)
-    c = _cal(db, m.workspace_id, e.calendar_id)
+    e = _entry(db, m, entry_id)
+    c = _cal(db, m, e.calendar_id)
     data = body.model_dump(exclude_unset=True, mode="json")
     if "planned_date" in data:
         data["planned_date"] = body.planned_date
@@ -336,16 +338,16 @@ def patch_entry(entry_id: uuid.UUID, body: EntryPatch, m: WorkspaceMember = Depe
 
 @router.delete("/entries/{entry_id}", status_code=204)
 def delete_entry(entry_id: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    e = _entry(db, m.workspace_id, entry_id)
-    c = _cal(db, m.workspace_id, e.calendar_id)
+    e = _entry(db, m, entry_id)
+    c = _cal(db, m, e.calendar_id)
     _event(db, c, user, "post_deleted", f"P-{e.seq:03d} {_label(e)}")
     db.delete(e)
 
 
 @router.post("/entries/{entry_id}/duplicate", response_model=EntryOut, status_code=201)
 def duplicate_entry(entry_id: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    e = _entry(db, m.workspace_id, entry_id)
-    c = _cal(db, m.workspace_id, e.calendar_id)
+    e = _entry(db, m, entry_id)
+    c = _cal(db, m, e.calendar_id)
     cols = ("planned_date", "post_type", "platforms", "platform_times", "hook", "description", "caption", "hashtags", "objective", "creative_direction", "media_ids")
     n = _new_entry(db, c, user, {**{k: getattr(e, k) for k in cols}, "tasks": [{**t, "done": False, "id": uuid.uuid4().hex[:12]} for t in e.tasks], "status": "draft"})
     _event(db, c, user, "post_duplicated", f"P-{e.seq:03d} → P-{n.seq:03d}")
@@ -356,6 +358,8 @@ def duplicate_entry(entry_id: uuid.UUID, m: WorkspaceMember = Depends(write), us
 @router.get("/calendar-entries", response_model=list[EntryOut])
 def workspace_entries(date_from: date | None = Query(None, alias="from"), date_to: date | None = Query(None, alias="to"), m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
     q = select(CalendarEntry, Calendar.name).join(Calendar, Calendar.id == CalendarEntry.calendar_id).where(CalendarEntry.workspace_id == m.workspace_id, Calendar.status != "archived")
+    if m.scope is not None:
+        q = q.where(or_(Calendar.brand_id.in_(m.scope), Calendar.created_by == m.user_id))
     return [_out(e, n) for e, n in db.execute(_range(q, date_from, date_to).limit(5000))]
 
 
@@ -390,7 +394,7 @@ def _stream(wb, name: str) -> StreamingResponse:
 
 @router.get("/calendars/{calendar_id}/export")
 def export_calendar(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     rows = list(db.scalars(_range(select(CalendarEntry).where(CalendarEntry.calendar_id == c.id), None, None)))
     ids = {i for e in rows for i in e.media_ids}
     names = {str(a.id): a.filename for a in db.scalars(select(MediaAsset).where(MediaAsset.id.in_(ids)))} if ids else {}
@@ -400,7 +404,7 @@ def export_calendar(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), 
 
 @router.get("/calendars/{calendar_id}/template")
 def template(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    _cal(db, m.workspace_id, calendar_id)
+    _cal(db, m, calendar_id)
     return _stream(io_.workbook([], {}), "content-calendar-template.xlsx")
 
 
@@ -419,7 +423,7 @@ def _read(file: UploadFile, sheet: str | None):
 @router.post("/calendars/{calendar_id}/import/headers")
 def import_headers(calendar_id: uuid.UUID, file: UploadFile = File(...), sheet: str | None = Form(None), header_row: int | None = Form(None), m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
     """Step 1: what's in the file, and a suggested column mapping."""
-    _cal(db, m.workspace_id, calendar_id)
+    _cal(db, m, calendar_id)
     sheets, name, rows = _read(file, sheet)
     if not rows:
         raise ApiError(422, "bad_file", "The sheet is empty")
@@ -434,7 +438,7 @@ def import_headers(calendar_id: uuid.UUID, file: UploadFile = File(...), sheet: 
 def import_entries(calendar_id: uuid.UUID, file: UploadFile = File(...), mapping: str = Form(...), sheet: str | None = Form(None), header_row: int = Form(1), commit: bool = Form(False),
                    m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
     """Step 2 (commit=false) previews every row with its validation result; step 3 (commit=true) saves the valid, non-duplicate rows."""
-    c = _cal(db, m.workspace_id, calendar_id)
+    c = _cal(db, m, calendar_id)
     try:
         mp = {k: (int(v) if v is not None else None) for k, v in json.loads(mapping).items() if k in io_.FIELDS}
     except (ValueError, TypeError):
@@ -455,7 +459,7 @@ def import_entries(calendar_id: uuid.UUID, file: UploadFile = File(...), mapping
         seen.add(k)
     counts = {s: sum(1 for p in parsed if p["status"] == s) for s in ("ok", "error", "duplicate")}
     if commit:
-        if c.requires_approval and not can(Role(m.role), "calendar.approve"):
+        if c.requires_approval and "approvals.approve" not in m.perms:
             for p in parsed:  # an editor can't bypass approval through a spreadsheet
                 if p["record"].get("status") == "approved":
                     p["record"]["status"] = "in_review"

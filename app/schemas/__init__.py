@@ -66,19 +66,19 @@ class WorkspaceOut(Out):
     name: str
     slug: str
     timezone: str
-    role: Role | None = None
+    role: str | None = None
 
 
 class MemberOut(Out):
     id: uuid.UUID
     user_id: uuid.UUID
-    role: Role
+    role: str
     email: str
     full_name: str
 
 
 class RoleIn(BaseModel):
-    role: Role
+    role: str = Field(min_length=1, max_length=40)
 
 
 class ActivityOut(Out):

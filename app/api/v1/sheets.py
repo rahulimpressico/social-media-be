@@ -17,6 +17,7 @@ from app.api.v1.calendar import XLSX, _cal, _check_brand, _event
 from app.db.session import get_db
 from app.models import Calendar, SheetColumn, SheetImport, SheetRow, SheetTab, User, WorkspaceMember
 from app.services import sheet_io as S
+from app.services.access import visible
 from app.services.errors import ApiError
 
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["sheets"])
@@ -81,15 +82,15 @@ def _tab_out(db: Db, t: SheetTab) -> dict:
     return {"id": str(t.id), "name": t.name, "position": t.position, "config": t.config or {}, "row_count": n, "columns": [_col(c) for c in cols]}
 
 
-def _sheet(db: Db, wid: uuid.UUID, sid: uuid.UUID) -> SheetTab:
-    t = db.scalar(select(SheetTab).where(SheetTab.id == sid, SheetTab.workspace_id == wid))
-    if not t:
+def _sheet(db: Db, m: WorkspaceMember, sid: uuid.UUID) -> SheetTab:
+    t = db.scalar(select(SheetTab).where(SheetTab.id == sid, SheetTab.workspace_id == m.workspace_id))
+    if not t or not visible(db, m, t):
         raise ApiError(404, "not_found", "Worksheet not found")
     return t
 
 
-def _sheet_cal(db: Db, wid: uuid.UUID, cid: uuid.UUID) -> Calendar:
-    c = _cal(db, wid, cid)
+def _sheet_cal(db: Db, m: WorkspaceMember, cid: uuid.UUID) -> Calendar:
+    c = _cal(db, m, cid)
     if c.layout != "sheet":
         raise ApiError(409, "not_a_sheet", "This is a classic calendar, not a spreadsheet calendar")
     return c
@@ -167,7 +168,7 @@ class DupIn(BaseModel):
 @router.post("/calendars/{calendar_id}/duplicate", status_code=201)
 def duplicate(calendar_id: uuid.UUID, body: DupIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
     """Reuse a calendar's structure (columns, types, dropdown options, defaults, view settings) for another brand or month; rows only if asked."""
-    src = _sheet_cal(db, m.workspace_id, calendar_id)
+    src = _sheet_cal(db, m, calendar_id)
     _check_brand(db, m.workspace_id, body.brand_id)
     c = Calendar(workspace_id=m.workspace_id, created_by=user.id, name=body.name, brand_id=body.brand_id, description=src.description, layout="sheet")
     db.add(c)
@@ -186,7 +187,7 @@ def duplicate(calendar_id: uuid.UUID, body: DupIn, m: WorkspaceMember = Depends(
 
 @router.get("/calendars/{calendar_id}/sheet")
 def get_sheet(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    c = _sheet_cal(db, m.workspace_id, calendar_id)
+    c = _sheet_cal(db, m, calendar_id)
     tabs = db.scalars(select(SheetTab).where(SheetTab.calendar_id == c.id).order_by(SheetTab.position)).all()
     return {"calendar": _cal_dict(db, c), "sheets": [_tab_out(db, t) for t in tabs]}
 
@@ -198,7 +199,7 @@ class TabIn(BaseModel):
 
 @router.post("/calendars/{calendar_id}/sheets", status_code=201)
 def add_tab(calendar_id: uuid.UUID, body: TabIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    c = _sheet_cal(db, m.workspace_id, calendar_id)
+    c = _sheet_cal(db, m, calendar_id)
     t = _new_tab(db, c, body.name, [] if body.template == "none" else S.TEMPLATES[body.template]["columns"])
     _event(db, c, user, "worksheet_added", t.name)
     return _tab_out(db, t)
@@ -211,7 +212,7 @@ class TabPatch(BaseModel):
 
 @router.patch("/sheets/{sheet_id}")
 def patch_tab(sheet_id: uuid.UUID, body: TabPatch, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     if body.name:
         t.name = body.name
     if body.config is not None:
@@ -225,8 +226,8 @@ def patch_tab(sheet_id: uuid.UUID, body: TabPatch, m: WorkspaceMember = Depends(
 
 @router.delete("/sheets/{sheet_id}", status_code=204)
 def delete_tab(sheet_id: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
-    c = _cal(db, m.workspace_id, t.calendar_id)
+    t = _sheet(db, m, sheet_id)
+    c = _cal(db, m, t.calendar_id)
     db.query(SheetRow).filter(SheetRow.worksheet_id == t.id).delete()
     db.query(SheetColumn).filter(SheetColumn.worksheet_id == t.id).delete()
     _event(db, c, user, "worksheet_deleted", t.name)
@@ -236,7 +237,7 @@ def delete_tab(sheet_id: uuid.UUID, m: WorkspaceMember = Depends(write), user: U
 # ---------------- columns ----------------
 @router.post("/sheets/{sheet_id}/columns", status_code=201)
 def add_column(sheet_id: uuid.UUID, body: ColIn, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     cols = _cols(db, t.id)
     idx = next((i + 1 for i, c in enumerate(cols) if c.key == body.after_key), len(cols))
     spec = {**body.model_dump(exclude={"after_key"}), "validation": _clean_validation(body.validation)}
@@ -244,7 +245,7 @@ def add_column(sheet_id: uuid.UUID, body: ColIn, m: WorkspaceMember = Depends(wr
     new = _add_cols(db, t, [spec])[0]
     for i, c in enumerate(order):
         (c or new).position = i
-    _event(db, _cal(db, m.workspace_id, t.calendar_id), user, "column_added", body.name)
+    _event(db, _cal(db, m, t.calendar_id), user, "column_added", body.name)
     return _col(new)
 
 
@@ -257,7 +258,7 @@ def _column(db: Db, sid: uuid.UUID, key: str) -> SheetColumn:
 
 @router.patch("/sheets/{sheet_id}/columns/{key}")
 def patch_column(sheet_id: uuid.UUID, key: str, body: ColPatch, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     c = _column(db, t.id, key)
     for k, v in body.model_dump(exclude_unset=True).items():
         if v is None and k not in ("default_value",):
@@ -268,14 +269,14 @@ def patch_column(sheet_id: uuid.UUID, key: str, body: ColPatch, m: WorkspaceMemb
 
 @router.delete("/sheets/{sheet_id}/columns/{key}", status_code=204)
 def delete_column(sheet_id: uuid.UUID, key: str, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     c = _column(db, t.id, key)
     for r in db.scalars(select(SheetRow).where(SheetRow.worksheet_id == t.id)):
         if key in (r.cells or {}) or key in (r.links or {}):
             r.cells = {k: v for k, v in r.cells.items() if k != key}
             r.links = {k: v for k, v in (r.links or {}).items() if k != key}
     t.config = {k: (None if v == key else v) for k, v in (t.config or {}).items()}
-    _event(db, _cal(db, m.workspace_id, t.calendar_id), user, "column_deleted", c.name)
+    _event(db, _cal(db, m, t.calendar_id), user, "column_deleted", c.name)
     db.delete(c)
 
 
@@ -285,7 +286,7 @@ class OrderIn(BaseModel):
 
 @router.put("/sheets/{sheet_id}/columns-order")
 def reorder(sheet_id: uuid.UUID, body: OrderIn, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     cols = {c.key: c for c in _cols(db, t.id)}
     if set(body.keys) != set(cols):
         raise ApiError(422, "validation_error", "Send every column key exactly once")
@@ -297,7 +298,7 @@ def reorder(sheet_id: uuid.UUID, body: OrderIn, m: WorkspaceMember = Depends(wri
 # ---------------- rows ----------------
 @router.get("/sheets/{sheet_id}/rows")
 def rows(sheet_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     return [_row(r) for r in db.scalars(select(SheetRow).where(SheetRow.worksheet_id == t.id).order_by(SheetRow.position, SheetRow.id))]
 
 
@@ -359,7 +360,7 @@ def _apply_cells(cols: dict[str, SheetColumn], cells: dict, base: dict, label: s
 @router.post("/sheets/{sheet_id}/ops")
 def ops(sheet_id: uuid.UUID, body: OpsIn, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
     """One atomic batch of cell edits, row inserts and row deletes: the same call serves typing, paste, add/delete row and undo/redo."""
-    t = _sheet(db, m.workspace_id, sheet_id)
+    t = _sheet(db, m, sheet_id)
     cols = {c.key: c for c in _cols(db, t.id)}
     changed: dict[str, SheetRow] = {}
     deleted: list[str] = []
@@ -420,7 +421,7 @@ def _tabs_with_cols(db: Db, cid: uuid.UUID) -> list[dict]:
 @router.post("/calendars/{calendar_id}/sheet-import/preview")
 def import_preview(calendar_id: uuid.UUID, file: UploadFile = File(...), header_rows: str = Form("{}"), m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
     """Step 1-3: every worksheet in the file with its detected header row, inferred column types, a preview, and a suggested mapping."""
-    c = _sheet_cal(db, m.workspace_id, calendar_id)
+    c = _sheet_cal(db, m, calendar_id)
     _, parsed = _file(file)
     try:
         hr = {k: int(v) for k, v in json.loads(header_rows).items()}
@@ -440,7 +441,7 @@ def import_preview(calendar_id: uuid.UUID, file: UploadFile = File(...), header_
     return {"filename": file.filename, "sheets": out, "worksheets": tabs}
 
 
-def _resolve(db: Db, c: Calendar, parsed: list, cfg: dict):
+def _resolve(db: Db, m: WorkspaceMember, c: Calendar, parsed: list, cfg: dict):
     by_name = {p["name"]: p for p in parsed}
     res = []
     for sc in cfg.get("sheets", []):
@@ -452,7 +453,7 @@ def _resolve(db: Db, c: Calendar, parsed: list, cfg: dict):
         tab = None
         if sc.get("target") not in (None, "new"):
             try:
-                tab = _sheet(db, c.workspace_id, uuid.UUID(sc["target"]))
+                tab = _sheet(db, m, uuid.UUID(sc["target"]))
             except ValueError:
                 raise ApiError(422, "bad_config", "Invalid target worksheet")
             if tab.calendar_id != c.id:
@@ -487,18 +488,18 @@ def _cfg(config: str) -> dict:
 @router.post("/calendars/{calendar_id}/sheet-import/plan")
 def import_plan(calendar_id: uuid.UUID, file: UploadFile = File(...), config: str = Form(...), m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
     """Step 4-5 (and the re-import comparison): validation warnings plus new / modified / deleted / unchanged counts. Changes nothing."""
-    c = _sheet_cal(db, m.workspace_id, calendar_id)
+    c = _sheet_cal(db, m, calendar_id)
     _, parsed = _file(file)
-    return {"sheets": _summary(_resolve(db, c, parsed, _cfg(config)))}
+    return {"sheets": _summary(_resolve(db, m, c, parsed, _cfg(config)))}
 
 
 @router.post("/calendars/{calendar_id}/sheet-import")
 def import_commit(calendar_id: uuid.UUID, file: UploadFile = File(...), config: str = Form(...), m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
     """Step 6: applies the plan in one transaction. Existing rows are only changed or removed when the user confirmed it."""
-    c = _sheet_cal(db, m.workspace_id, calendar_id)
+    c = _sheet_cal(db, m, calendar_id)
     _, parsed = _file(file)
     cfg = _cfg(config)
-    res = _resolve(db, c, parsed, cfg)
+    res = _resolve(db, m, c, parsed, cfg)
     summ = _summary(res)
     if any(s["needs_confirmation"] for s in summ) and not cfg.get("confirm"):
         raise ApiError(409, "confirmation_required", "This import changes existing rows. Review the comparison and confirm.")
@@ -535,7 +536,7 @@ def import_commit(calendar_id: uuid.UUID, file: UploadFile = File(...), config: 
 
 @router.get("/calendars/{calendar_id}/sheet-imports")
 def import_history(calendar_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
-    _sheet_cal(db, m.workspace_id, calendar_id)
+    _sheet_cal(db, m, calendar_id)
     rows_ = db.execute(select(SheetImport, User.full_name).outerjoin(User, User.id == SheetImport.user_id).where(SheetImport.calendar_id == calendar_id).order_by(SheetImport.created_at.desc()).limit(50)).all()
     return [{"id": str(j.id), "filename": j.filename, "user": n or "", "created_at": j.created_at, "summary": j.summary} for j, n in rows_]
 
@@ -555,7 +556,7 @@ def export(body: ExportIn, m: WorkspaceMember = Depends(view), db: Db = Depends(
     sheets, names = [], []
     multi = len(body.calendar_ids) > 1
     for cid in body.calendar_ids:
-        c = _sheet_cal(db, m.workspace_id, cid)
+        c = _sheet_cal(db, m, cid)
         names.append(c.name)
         q = select(SheetTab).where(SheetTab.calendar_id == c.id).order_by(SheetTab.position)
         for t in db.scalars(q):

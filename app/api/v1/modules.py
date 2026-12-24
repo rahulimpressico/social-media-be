@@ -5,10 +5,9 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Callable, Literal
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
-from sqlalchemy import Boolean, String, cast, func, or_, select
-from sqlalchemy.orm import Session as Db
+from sqlalchemy import Boolean, String, and_, cast, func, or_, select
+from sqlalchemy.orm import Session as Db, object_session
 
 from app.api.deps import audit, current_user, membership
 from app.db.session import get_db
@@ -17,6 +16,7 @@ from app.schemas import Out
 from app.services import links as L
 from app.services import storage
 from app.services.export import xlsx_response
+from app.services.access import reports_scope
 from app.services.errors import ApiError
 
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["modules"])
@@ -29,10 +29,10 @@ Priority = Literal["low", "medium", "high"]
 
 
 # ---------------- the factory ----------------
-def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseModel], Out_: type[BaseModel], write_perm: str, search: tuple[str, ...], filters: dict[str, str] | None = None,
+def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseModel], Out_: type[BaseModel], mod: str, search: tuple[str, ...], filters: dict[str, str] | None = None,
          tag_col: bool = True, sorts: dict[str, str] | None = None, default_sort: str = "updated_at", versioned: tuple[str, ...] | None = None, extra_conds: Callable | None = None,
          scope: Callable | None = None, decorate: Callable | None = None, before_delete: Callable | None = None, on_save: Callable | None = None, title_attr: str = "title") -> None:
-    write = membership(write_perm)
+    view, create_p, edit_p, delete_p = (membership(f"{mod}.{a}") for a in ("view", "create", "edit", "delete"))
     filters = filters or {}
     sorts = {"updated_at": "updated_at", "created_at": "created_at", title_attr: title_attr, **(sorts or {})}
     has = lambda col: hasattr(Model, col)  # noqa: E731
@@ -63,14 +63,30 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
         if data.get("assignee_id") and not db.scalar(select(WorkspaceMember.id).where(WorkspaceMember.workspace_id == wid, WorkspaceMember.user_id == data["assignee_id"])):
             raise ApiError(422, "validation_error", "Assignee must be a workspace member")
 
+    def seen(db: Db, m: WorkspaceMember, user: User) -> list:
+        """Row-level access: restricted members only see their clients' records; without tasks.assign you only see your own tasks."""
+        c = []
+        if m.scope is not None and has("brand_id"):
+            c.append(or_(Model.brand_id.in_(m.scope), and_(Model.brand_id.is_(None), Model.created_by == user.id)))
+        if Model is Task and "tasks.assign" not in m.perms:
+            c.append(or_(Task.assignee_id == user.id, Task.created_by == user.id))
+        return c
+
+    def can_assign(db: Db, m: WorkspaceMember, data: dict) -> None:
+        a = data.get("assignee_id")
+        if a and has("assignee_id") and a != m.user_id:
+            team = reports_scope(db, m)
+            if "tasks.assign" not in m.perms or (team is not None and a not in team):
+                raise ApiError(403, "forbidden", "You can't assign work to that person")
+
     def get(db: Db, m: WorkspaceMember, user: User, oid: uuid.UUID):
-        o = db.scalar(select(Model).where(Model.id == oid, Model.workspace_id == m.workspace_id, *visible(user)))
+        o = db.scalar(select(Model).where(Model.id == oid, Model.workspace_id == m.workspace_id, *visible(user), *seen(db, m, user)))
         if not o:
             raise ApiError(404, "not_found", "Not found")
         return o
 
-    def parts(qp, m: WorkspaceMember, user: User):
-        conds = [Model.workspace_id == m.workspace_id, *visible(user)]
+    def parts(db: Db, qp, m: WorkspaceMember, user: User):
+        conds = [Model.workspace_id == m.workspace_id, *visible(user), *seen(db, m, user)]
         q = qp.get("q", "").strip().lower().replace("%", "").replace("_", "")[:100]
         if q:
             conds.append(or_(*[func.lower(getattr(Model, c)).like(f"%{q}%") for c in search], *([func.lower(cast(Model.tags, String)).like(f"%{q}%")] if tag_col and has("tags") else [])))
@@ -90,7 +106,7 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
     # registered before /{oid} so "export" is never parsed as an id
     @router.get(f"/{path}/export", name=f"export_{path}")
     def export(request: Request, m: WorkspaceMember = Depends(view), user: User = Depends(current_user), db: Db = Depends(get_db)):
-        conds, order = parts(request.query_params, m, user)
+        conds, order = parts(db, request.query_params, m, user)
         rows = db.scalars(select(Model).where(*conds).order_by(order, Model.id).limit(5000)).all()
         skip = {"id", "brand_id", "competitor_id", "media_id", "assignee_id", "file_size", "file_mime"}
         cols = [c for c in Out_.model_fields if c not in skip]
@@ -100,16 +116,19 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
     @router.get(f"/{path}", name=f"list_{path}")
     def list_(request: Request, m: WorkspaceMember = Depends(view), user: User = Depends(current_user), db: Db = Depends(get_db)):
         qp = request.query_params
-        conds, order = parts(qp, m, user)
+        conds, order = parts(db, qp, m, user)
         page, size = max(_int(qp.get("page"), 1), 1), min(max(_int(qp.get("page_size"), 25), 1), 100)
         total = db.scalar(select(func.count()).select_from(Model).where(*conds))
         rows = db.scalars(select(Model).where(*conds).order_by(order, Model.id).limit(size).offset((page - 1) * size)).all()
         return {"total": total, "page": page, "page_size": size, "items": out(db, list(rows))}
 
     @router.post(f"/{path}", status_code=201, name=f"create_{path}")
-    def create(body: In, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):  # type: ignore[valid-type]
+    def create(body: In, m: WorkspaceMember = Depends(create_p), user: User = Depends(current_user), db: Db = Depends(get_db)):  # type: ignore[valid-type]
         data = body.model_dump()
+        can_assign(db, m, data)
         check_refs(db, m.workspace_id, data)
+        if m.scope is not None and data.get("brand_id") not in m.scope and has("brand_id") and data.get("brand_id"):
+            raise ApiError(404, "not_found", "Brand not found")
         if "tags" in data:
             data["tags"] = L.clean_tags(data["tags"])
         o = Model(workspace_id=m.workspace_id, created_by=user.id, **data)
@@ -129,7 +148,10 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
         return out(db, [get(db, m, user, oid)])[0]
 
     def apply(db: Db, m: WorkspaceMember, user: User, o, data: dict):
+        can_assign(db, m, data)
         check_refs(db, m.workspace_id, data)
+        if m.scope is not None and has("brand_id") and data.get("brand_id") and data["brand_id"] not in m.scope:
+            raise ApiError(404, "not_found", "Brand not found")
         if "tags" in data and data["tags"] is not None:
             data["tags"] = L.clean_tags(data["tags"])
         changed = False
@@ -148,13 +170,13 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
         return o
 
     @router.patch(f"/{path}/{{oid}}", name=f"update_{path}")
-    def update(oid: uuid.UUID, body: Patch, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):  # type: ignore[valid-type]
+    def update(oid: uuid.UUID, body: Patch, m: WorkspaceMember = Depends(edit_p), user: User = Depends(current_user), db: Db = Depends(get_db)):  # type: ignore[valid-type]
         o = apply(db, m, user, get(db, m, user, oid), body.model_dump(exclude_unset=True))
         db.flush()
         return out(db, [o])[0]
 
     @router.delete(f"/{path}/{{oid}}", status_code=204, name=f"delete_{path}")
-    def delete(oid: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
+    def delete(oid: uuid.UUID, m: WorkspaceMember = Depends(delete_p), user: User = Depends(current_user), db: Db = Depends(get_db)):
         o = get(db, m, user, oid)
         if before_delete:
             before_delete(o)
@@ -171,7 +193,7 @@ def crud(*, path: str, etype: str, Model, In: type[BaseModel], Patch: type[BaseM
             return L.versions(db, m.workspace_id, etype, oid)
 
         @router.post(f"/{path}/{{oid}}/versions/{{vid}}/restore", name=f"restore_{path}")
-        def restore(oid: uuid.UUID, vid: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
+        def restore(oid: uuid.UUID, vid: uuid.UUID, m: WorkspaceMember = Depends(edit_p), user: User = Depends(current_user), db: Db = Depends(get_db)):
             o = get(db, m, user, oid)
             v = db.get(ItemVersion, vid)
             if not v or v.entity_id != o.id or v.workspace_id != m.workspace_id:
@@ -594,13 +616,13 @@ def _personal_only(user: User):
     return or_(WorkNote.note_type != "personal", WorkNote.created_by == user.id)  # personal notes are private to their author
 
 
-crud(path="work-notes", etype="note", Model=WorkNote, In=NoteIn, Patch=NotePatch, Out_=NoteOut, write_perm="research.write", search=("title", "body", "category"),
+crud(path="work-notes", etype="note", Model=WorkNote, In=NoteIn, Patch=NotePatch, Out_=NoteOut, mod="research", search=("title", "body", "category"),
      filters={"note_type": "note_type", "category": "category", "pinned": "pinned", "favourite": "favourite", "brand_id": "brand_id", "competitor_id": "competitor_id"}, scope=_personal_only)
-crud(path="references", etype="reference", Model=ReferenceItem, In=RefIn, Patch=RefPatch, Out_=RefOut, write_perm="research.write", search=("title", "url", "description", "observations", "category"),
+crud(path="references", etype="reference", Model=ReferenceItem, In=RefIn, Patch=RefPatch, Out_=RefOut, mod="research", search=("title", "url", "description", "observations", "category"),
      filters={"platform": "platform", "category": "category", "favourite": "favourite", "brand_id": "brand_id", "competitor_id": "competitor_id"})
-crud(path="strategies", etype="strategy", Model=Strategy, In=StrategyIn, Patch=StrategyPatch, Out_=StrategyOut, write_perm="brands.manage", search=("name", "objective", "description"),
+crud(path="strategies", etype="strategy", Model=Strategy, In=StrategyIn, Patch=StrategyPatch, Out_=StrategyOut, mod="campaigns", search=("name", "objective", "description"),
      filters={"strategy_type": "strategy_type", "status": "status", "brand_id": "brand_id"}, title_attr="name", versioned=STRATEGY_FIELDS)
-crud(path="ideas", etype="idea", Model=ContentIdea, In=IdeaIn, Patch=IdeaPatch, Out_=IdeaOut, write_perm="research.write", search=("title", "description", "hook", "pillar"),
+crud(path="ideas", etype="idea", Model=ContentIdea, In=IdeaIn, Patch=IdeaPatch, Out_=IdeaOut, mod="content", search=("title", "description", "hook", "pillar"),
      filters={"status": "status", "platform": "platform", "format": "format", "priority": "priority", "pillar": "pillar", "brand_id": "brand_id"})
 
 
@@ -632,7 +654,7 @@ def _task_save(t: Task, data: dict, _existing):
         t.completed_at = datetime.now(UTC) if t.status == "completed" else None
 
 
-crud(path="tasks", etype="task", Model=Task, In=TaskIn, Patch=TaskPatch, Out_=TaskOut, write_perm="research.write", search=("title", "description", "category"), tag_col=False,
+crud(path="tasks", etype="task", Model=Task, In=TaskIn, Patch=TaskPatch, Out_=TaskOut, mod="tasks", search=("title", "description", "category"), tag_col=False,
      filters={"status": "status", "priority": "priority", "category": "category", "brand_id": "brand_id"}, sorts={"due_date": "due_date", "priority": "priority"}, extra_conds=_task_conds, on_save=_task_save)
 
 
@@ -646,27 +668,27 @@ def _campaign_stats(db: Db, objs: list) -> list[dict]:
     return out
 
 
-crud(path="campaigns", etype="campaign", Model=Campaign, In=CampaignIn, Patch=CampaignPatch, Out_=CampaignOut, write_perm="brands.manage", search=("name", "objective", "description"), tag_col=False,
+crud(path="campaigns", etype="campaign", Model=Campaign, In=CampaignIn, Patch=CampaignPatch, Out_=CampaignOut, mod="campaigns", search=("name", "objective", "description"), tag_col=False,
      filters={"status": "status", "brand_id": "brand_id"}, title_attr="name", versioned=CAMPAIGN_FIELDS, decorate=_campaign_stats)
 
 
 def _drop_file(r: ResearchItem) -> None:
     if r.file_key:
-        storage.delete(r.file_key)
+        storage.delete(r.file_key, object_session(r))
 
 
-crud(path="research", etype="research", Model=ResearchItem, In=ResearchIn, Patch=ResearchPatch, Out_=ResearchOut, write_perm="research.write", search=("title", "summary", "observations", "category"),
+crud(path="research", etype="research", Model=ResearchItem, In=ResearchIn, Patch=ResearchPatch, Out_=ResearchOut, mod="research", search=("title", "summary", "observations", "category"),
      filters={"kind": "kind", "category": "category", "brand_id": "brand_id", "competitor_id": "competitor_id"}, versioned=RESEARCH_FIELDS, before_delete=_drop_file)
 
 
 # research files: PDF, DOCX, XLSX
 @router.post("/research/{rid}/file", response_model=ResearchOut)
-def upload_file(rid: uuid.UUID, file: UploadFile = File(...), m: WorkspaceMember = Depends(membership("research.write")), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def upload_file(rid: uuid.UUID, file: UploadFile = File(...), m: WorkspaceMember = Depends(membership("research.create")), user: User = Depends(current_user), db: Db = Depends(get_db)):
     r = db.scalar(select(ResearchItem).where(ResearchItem.id == rid, ResearchItem.workspace_id == m.workspace_id))
     if not r:
         raise ApiError(404, "not_found", "Not found")
     name = (file.filename or "document").replace("\\", "/").split("/")[-1][:255]
-    key, mime, size = storage.save_document(m.workspace_id, file.file, name)
+    key, mime, size = storage.save_document(m.workspace_id, file.file, name, db)
     _drop_file(r)
     r.file_key, r.file_name, r.file_mime, r.file_size = key, name, mime, size
     audit(db, "research.file_uploaded", user, m.workspace_id, id=str(r.id), filename=name)
@@ -674,15 +696,15 @@ def upload_file(rid: uuid.UUID, file: UploadFile = File(...), m: WorkspaceMember
 
 
 @router.get("/research/{rid}/file")
-def download_file(rid: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
+def download_file(rid: uuid.UUID, m: WorkspaceMember = Depends(membership("research.view")), db: Db = Depends(get_db)):
     r = db.scalar(select(ResearchItem).where(ResearchItem.id == rid, ResearchItem.workspace_id == m.workspace_id))
     if not r or not r.file_key:
         raise ApiError(404, "not_found", "File not found")
-    return FileResponse(storage.open_path(r.file_key), media_type=r.file_mime, filename=r.file_name, headers={"X-Content-Type-Options": "nosniff"})
+    return storage.response(r.file_key, db, r.file_mime, filename=r.file_name, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @router.delete("/research/{rid}/file", status_code=204)
-def remove_file(rid: uuid.UUID, m: WorkspaceMember = Depends(membership("research.write")), db: Db = Depends(get_db)):
+def remove_file(rid: uuid.UUID, m: WorkspaceMember = Depends(membership("research.create")), db: Db = Depends(get_db)):
     r = db.scalar(select(ResearchItem).where(ResearchItem.id == rid, ResearchItem.workspace_id == m.workspace_id))
     if not r:
         raise ApiError(404, "not_found", "Not found")

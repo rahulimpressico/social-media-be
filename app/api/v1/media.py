@@ -4,9 +4,8 @@ from typing import Annotated
 
 import jwt
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, StringConstraints
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.orm import Session as Db
 
 from app.api.deps import audit, current_user, membership
@@ -15,10 +14,11 @@ from app.db.session import get_db
 from app.models import Brand, MediaAsset, MediaFolder, User, WorkspaceMember
 from app.schemas import Name, Out
 from app.services import storage
+from app.services.access import visible
 from app.services.errors import ApiError
 
 router = APIRouter(tags=["media"])
-view = membership("workspace.view")
+view = membership("media.view")
 write = membership("media.write")
 Tag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
 
@@ -62,10 +62,11 @@ class AssetPatch(BaseModel):
     clear_brand: bool = False
 
 
-def _check_refs(db: Db, wid: uuid.UUID, folder_id: uuid.UUID | None, brand_id: uuid.UUID | None) -> None:
+def _check_refs(db: Db, m: WorkspaceMember, folder_id: uuid.UUID | None, brand_id: uuid.UUID | None) -> None:
+    wid = m.workspace_id
     if folder_id and not db.scalar(select(MediaFolder.id).where(MediaFolder.id == folder_id, MediaFolder.workspace_id == wid)):
         raise ApiError(404, "not_found", "Folder not found")
-    if brand_id and not db.scalar(select(Brand.id).where(Brand.id == brand_id, Brand.workspace_id == wid)):
+    if brand_id and (not db.scalar(select(Brand.id).where(Brand.id == brand_id, Brand.workspace_id == wid)) or (m.scope is not None and brand_id not in m.scope)):
         raise ApiError(404, "not_found", "Brand not found")
 
 
@@ -85,7 +86,7 @@ def create_folder(body: FolderIn, m: WorkspaceMember = Depends(write), db: Db = 
 
 
 @router.delete("/workspaces/{workspace_id}/media/folders/{folder_id}", status_code=204)
-def delete_folder(folder_id: uuid.UUID, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
+def delete_folder(folder_id: uuid.UUID, m: WorkspaceMember = Depends(membership("media.delete")), db: Db = Depends(get_db)):
     f = db.get(MediaFolder, folder_id)
     if not f or f.workspace_id != m.workspace_id:
         raise ApiError(404, "not_found", "Folder not found")
@@ -96,6 +97,8 @@ def delete_folder(folder_id: uuid.UUID, m: WorkspaceMember = Depends(write), db:
 def list_media(q: str = "", folder_id: uuid.UUID | None = None, brand_id: uuid.UUID | None = None, kind: str = Query("", pattern="^(image|video)?$"),
                limit: int = Query(40, ge=1, le=100), offset: int = Query(0, ge=0), m: WorkspaceMember = Depends(view), db: Db = Depends(get_db)):
     where = [MediaAsset.workspace_id == m.workspace_id]
+    if m.scope is not None:
+        where.append(or_(MediaAsset.brand_id.in_(m.scope), and_(MediaAsset.brand_id.is_(None), MediaAsset.uploaded_by == m.user_id)))
     if q:
         like = f"%{q.replace('%', '').replace('_', '')}%"
         where.append(or_(MediaAsset.filename.ilike(like), cast(MediaAsset.tags, String).ilike(like)))
@@ -117,8 +120,8 @@ def upload(file: UploadFile = File(...), folder_id: str = Form(""), brand_id: st
         fid, bid = (uuid.UUID(folder_id) if folder_id else None), (uuid.UUID(brand_id) if brand_id else None)
     except ValueError:
         raise ApiError(422, "validation_error", "Invalid folder or brand id")
-    _check_refs(db, m.workspace_id, fid, bid)
-    key, mime, size = storage.save(m.workspace_id, file.file)
+    _check_refs(db, m, fid, bid)
+    key, mime, size = storage.save(m.workspace_id, file.file, db)
     name = (file.filename or "upload").replace("\\", "/").split("/")[-1][:255]
     a = MediaAsset(workspace_id=m.workspace_id, folder_id=fid, brand_id=bid, filename=name, mime=mime, size=size, storage_key=key, tags=[], uploaded_by=user.id)
     db.add(a)
@@ -129,7 +132,7 @@ def upload(file: UploadFile = File(...), folder_id: str = Form(""), brand_id: st
 
 def _asset(db: Db, m: WorkspaceMember, asset_id: uuid.UUID) -> MediaAsset:
     a = db.get(MediaAsset, asset_id)
-    if not a or a.workspace_id != m.workspace_id:
+    if not a or a.workspace_id != m.workspace_id or not visible(db, m, a):
         raise ApiError(404, "not_found", "Asset not found")
     return a
 
@@ -140,9 +143,9 @@ def get_asset(asset_id: uuid.UUID, m: WorkspaceMember = Depends(view), db: Db = 
 
 
 @router.patch("/workspaces/{workspace_id}/media/{asset_id}", response_model=AssetOut)
-def update_asset(asset_id: uuid.UUID, body: AssetPatch, m: WorkspaceMember = Depends(write), db: Db = Depends(get_db)):
+def update_asset(asset_id: uuid.UUID, body: AssetPatch, m: WorkspaceMember = Depends(membership("media.edit")), db: Db = Depends(get_db)):
     a = _asset(db, m, asset_id)
-    _check_refs(db, m.workspace_id, body.folder_id, body.brand_id)
+    _check_refs(db, m, body.folder_id, body.brand_id)
     if body.tags is not None:
         a.tags = sorted({t.lower() for t in body.tags})
     if body.filename:
@@ -155,11 +158,11 @@ def update_asset(asset_id: uuid.UUID, body: AssetPatch, m: WorkspaceMember = Dep
 
 
 @router.delete("/workspaces/{workspace_id}/media/{asset_id}", status_code=204)
-def delete_asset(asset_id: uuid.UUID, m: WorkspaceMember = Depends(write), user: User = Depends(current_user), db: Db = Depends(get_db)):
+def delete_asset(asset_id: uuid.UUID, m: WorkspaceMember = Depends(membership("media.delete")), user: User = Depends(current_user), db: Db = Depends(get_db)):
     a = _asset(db, m, asset_id)
     db.delete(a)
     db.flush()
-    storage.delete(a.storage_key)
+    storage.delete(a.storage_key, db)
     audit(db, "media.deleted", user, m.workspace_id, filename=a.filename)
 
 
@@ -172,4 +175,4 @@ def serve(asset_id: uuid.UUID, sig: str, db: Db = Depends(get_db)):
     a = db.get(MediaAsset, asset_id) if ok else None
     if not a:
         raise ApiError(404, "not_found", "File not found")
-    return FileResponse(storage.open_path(a.storage_key), media_type=a.mime, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"})
+    return storage.response(a.storage_key, db, a.mime, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"})
